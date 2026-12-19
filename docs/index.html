@@ -45,7 +45,7 @@
       <button id="btn-leave" class="icon-btn" type="button" aria-label="Leave Jam">
         <svg viewBox="0 0 24 24" width="24" height="24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
-      <div class="room-title">Jam <span id="room-code"></span></div>
+      <div class="room-title" aria-label="Jam code"><span id="room-code"></span></div>
       <button id="btn-members" class="chip" type="button" aria-label="People in this Jam">
         <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="8" r="4" fill="currentColor"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6" fill="currentColor"/></svg>
         <span id="member-count">1</span>
@@ -117,7 +117,11 @@
       <input id="add-input" type="search" enterkeyhint="go" placeholder="Paste a link" aria-label="Paste a link or search">
       <button class="btn primary" type="submit">Add</button>
     </form>
-    <input id="tidal-title" class="tidal-title" maxlength="120" placeholder="TIDAL song name (optional)" hidden>
+    <div id="tidal-extra" class="tidal-extra" hidden>
+      <input id="tidal-title" maxlength="120" placeholder="Song name (optional)" aria-label="TIDAL song name">
+      <input id="tidal-length" inputmode="numeric" maxlength="8" placeholder="Length, e.g. 3:45" aria-label="TIDAL song length">
+      <p class="hint">Add the length shown in TIDAL and the Jam moves on to the next song by itself.</p>
+    </div>
     <p id="add-error" class="error" hidden></p>
     <p id="add-help" class="hint">In YouTube, Spotify or TIDAL tap <b>Share → Copy link</b>, then paste it here.</p>
     <ul id="results" class="results"></ul>

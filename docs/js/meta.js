@@ -51,6 +51,7 @@ export async function lookup({ source, ref }, extra = {}) {
   else if (source === 'spotify') meta = await spotifyMeta(ref);
   else meta = { source, ref };
   if (source === 'tidal' && extra.title) meta.title = extra.title.slice(0, 200);
+  if (source === 'tidal' && extra.durationMs) meta.durationMs = extra.durationMs;
   return meta;
 }
 

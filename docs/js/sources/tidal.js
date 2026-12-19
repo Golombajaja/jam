@@ -25,6 +25,7 @@ export class TidalSource {
       const secs = Math.ceil(-expectedMs / 1000);
       s = { kind: 'tidal-countdown', text: `Open the song in TIDAL now. Press play there in ${secs} s.`, countdown: secs, link: tidalUrl(item.ref) };
     } else if (expectedMs < 4000) s = { kind: 'tidal-go', text: 'Press play in TIDAL now!', link: tidalUrl(item.ref) };
+    else if (item.durationMs) s = { kind: 'tidal-playing', text: 'Playing in TIDAL. The next song starts by itself.', link: tidalUrl(item.ref) };
     else s = { kind: 'tidal-playing', text: 'Playing in TIDAL. Tap Next when the song ends.', link: tidalUrl(item.ref) };
     const key = `${s.kind}:${s.countdown ?? ''}`;
     if (key !== this.lastKey) { this.lastKey = key; this.cb.onStatus(s); }

@@ -448,8 +448,9 @@ function openAdd() {
   $('add-input').value = '';
   $('add-error').hidden = true;
   $('results').replaceChildren();
-  $('tidal-title').hidden = true;
+  $('tidal-extra').hidden = true;
   $('tidal-title').value = '';
+  $('tidal-length').value = '';
   const s = searchAvailable();
   const what = [s.spotify && 'Spotify', s.youtube && 'YouTube'].filter(Boolean).join(' and ');
   $('add-input').placeholder = what ? `Search ${what}, or paste a link` : 'Paste a link';
@@ -461,7 +462,7 @@ function onAddInput() {
   const v = $('add-input').value.trim();
   $('add-error').hidden = true;
   const parsed = parseLink(v);
-  $('tidal-title').hidden = parsed.source !== 'tidal';
+  $('tidal-extra').hidden = parsed.source !== 'tidal';
   clearTimeout(searchTimer);
   const s = searchAvailable();
   if (!v || parsed.source || /^https?:|^spotify:/i.test(v) || !(s.spotify || s.youtube)) {
@@ -510,8 +511,23 @@ async function onAddSubmit(e) {
     $('add-error').hidden = false;
     return;
   }
-  const ok = await addFromText(v, { title: $('tidal-title').value.trim() });
+  const lengthText = $('tidal-length').value.trim();
+  const durationMs = parseLength(lengthText);
+  if (parsed.source === 'tidal' && lengthText && !durationMs) {
+    $('add-error').textContent = 'Write the length like 3:45, or leave it empty.';
+    $('add-error').hidden = false;
+    return;
+  }
+  const ok = await addFromText(v, { title: $('tidal-title').value.trim(), durationMs });
   if (ok) closeDialog('dlg-add');
+}
+
+// "3:45" or "1:02:03" → milliseconds; anything else → 0
+export function parseLength(t) {
+  const m = /^(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)$/.exec(t || '');
+  if (!m) return 0;
+  const ms = ((Number(m[1] || 0) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000;
+  return ms >= 10000 ? ms : 0;
 }
 
 async function addFromText(text, extra) {
