@@ -1,0 +1,25 @@
+{
+  "name": "jam",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/links.test.mjs && node test/timeline.test.mjs && node test/e2e.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "esbuild": "^0.28.2",
+    "firebase": "^13.5.1",
+    "peer": "^1.0.2",
+    "peerjs": "^1.5.5",
+    "playwright": "^1.66.1",
+    "qrcode-generator": "^2.0.4"
+  },
+  "type": "module",
+  "devDependencies": {
+    "firebase-tools": "^15.40.0"
+  },
+  "private": "true"
+}

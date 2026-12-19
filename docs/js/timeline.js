@@ -1,0 +1,94 @@
+// Pure helpers for the shared playback timeline. No I/O, so they are unit-tested.
+//
+// playback = { itemId, playing, positionMs, at, rev, ended }
+//   positionMs: position at server time `at`.
+//   at may lie in the future: playback then starts at that moment, which gives
+//   every phone time to buffer, and shows a countdown before it.
+
+export const START_LEAD_MS = 1500;   // delay before a newly started song begins
+export const PREV_RESTART_MS = 3000; // "previous" restarts the song after this point
+export const TIDAL_LEAD_MS = 15000;  // TIDAL is started by hand, so give people time to get ready
+
+export function leadFor(item) {
+  return item && item.source === 'tidal' ? TIDAL_LEAD_MS : START_LEAD_MS;
+}
+
+export function expectedPosition(playback, serverNow) {
+  if (!playback || !playback.itemId) return 0;
+  if (!playback.playing) return playback.positionMs || 0;
+  return (playback.positionMs || 0) + (serverNow - (playback.at || serverNow));
+}
+
+// Queue as array sorted by order (ties broken by id for determinism).
+export function sortedQueue(queueObj) {
+  return Object.entries(queueObj || {})
+    .map(([id, v]) => ({ id, ...v }))
+    .sort((a, b) => (a.order - b.order) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export function nextItem(queue, currentId) {
+  if (!queue.length) return null;
+  const i = queue.findIndex((q) => q.id === currentId);
+  if (i < 0) return queue[0];
+  for (let j = i + 1; j < queue.length; j++) if (!queue[j].unplayable) return queue[j];
+  return null;
+}
+
+export function prevItem(queue, currentId) {
+  const i = queue.findIndex((q) => q.id === currentId);
+  for (let j = i - 1; j >= 0; j--) if (!queue[j].unplayable) return queue[j];
+  return null;
+}
+
+// Order value that places an item directly after the current one.
+export function orderAfterCurrent(queue, currentId) {
+  const i = queue.findIndex((q) => q.id === currentId);
+  if (i < 0) return queue.length ? queue[queue.length - 1].order + 1 : 1;
+  const cur = queue[i].order;
+  const following = queue[i + 1];
+  return following ? (cur + following.order) / 2 : cur + 1;
+}
+
+export function orderAtEnd(queue) {
+  return queue.length ? queue[queue.length - 1].order + 1 : 1;
+}
+
+// --- state transitions: each returns the new playback object (or null for "no change").
+
+export function startItem(itemId, serverNow, prevRev = 0, by = null, lead = START_LEAD_MS) {
+  return { itemId, playing: true, positionMs: 0, at: serverNow + lead, rev: prevRev + 1, ended: false, by };
+}
+
+export function play(pb, serverNow, by) {
+  if (!pb || !pb.itemId || pb.playing) return null;
+  return { ...pb, playing: true, at: serverNow + 300, ended: false, rev: (pb.rev || 0) + 1, by };
+}
+
+export function pause(pb, serverNow, by) {
+  if (!pb || !pb.itemId || !pb.playing) return null;
+  return { ...pb, playing: false, positionMs: Math.max(0, expectedPosition(pb, serverNow)), at: serverNow, rev: (pb.rev || 0) + 1, by };
+}
+
+export function seek(pb, positionMs, serverNow, by) {
+  if (!pb || !pb.itemId) return null;
+  const pos = Math.max(0, Math.round(positionMs));
+  return pb.playing
+    ? { ...pb, positionMs: pos, at: serverNow + 300, rev: (pb.rev || 0) + 1, by }
+    : { ...pb, positionMs: pos, at: serverNow, rev: (pb.rev || 0) + 1, by };
+}
+
+// Advance past `fromItemId`. Guarded: does nothing if another phone already advanced.
+export function advance(pb, queue, fromItemId, serverNow, by) {
+  if (!pb || pb.itemId !== fromItemId) return null;
+  const nxt = nextItem(queue, fromItemId);
+  if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by, leadFor(nxt));
+  return { ...pb, playing: false, positionMs: 0, at: serverNow, ended: true, rev: (pb.rev || 0) + 1, by };
+}
+
+export function previous(pb, queue, serverNow, by) {
+  if (!pb || !pb.itemId) return null;
+  if (expectedPosition(pb, serverNow) > PREV_RESTART_MS) return seek(pb, 0, serverNow, by);
+  const p = prevItem(queue, pb.itemId);
+  if (!p) return seek(pb, 0, serverNow, by);
+  return startItem(p.id, serverNow, pb.rev || 0, by, leadFor(p));
+}

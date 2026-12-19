@@ -1,0 +1,633 @@
+// Jam: listen together, in sync. App start-up, screens and controls.
+import qrcode from '../vendor/qrcode.mjs';
+import { CONFIG } from './config.js';
+import {
+  initBackend, backendConfigured, createRoom, roomExists, Room, serverNow, myUid, onConnectionChange, CODE_RE,
+} from './backend.js';
+import { parseLink } from './links.js';
+import { expectedPosition } from './timeline.js';
+import { Engine } from './engine.js';
+import { lookup, search, searchAvailable } from './meta.js';
+import {
+  spotifyConfigured, spotifyLoggedIn, startSpotifyLogin, finishSpotifyLogin, spotifyLogout,
+} from './spotifyAuth.js';
+import { YouTubeSource } from './sources/youtube.js';
+import { SpotifySource, spotifyTrackMeta } from './sources/spotify.js';
+import { TidalSource, tidalUrl } from './sources/tidal.js';
+import { FakeSource } from './sources/fake.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+// Test mode (automated tests only). Kept for the tab's lifetime, like the emulator setting.
+if (params.get('test') === '1') sessionStorage.setItem('jam.test', '1');
+const TEST = sessionStorage.getItem('jam.test') === '1';
+const LS = { name: 'jam.name', room: 'jam.room', share: 'jam.pendingShare' };
+
+let room = null;
+let engine = null;
+let wakeLock = null;
+let seeking = false;
+let toastTimer = 0;
+let filledMeta = new Set();
+
+// ---------------------------------------------------------------- helpers
+
+function show(view) {
+  for (const v of ['home', 'name', 'room']) $(`view-${v}`).hidden = v !== view;
+}
+
+function toast(text, ms = 2600) {
+  const t = $('toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+function fmt(ms) {
+  if (!Number.isFinite(ms) || ms < 0) ms = 0;
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+function roomLink(code) {
+  return `${location.origin}${location.pathname}?r=${code}`;
+}
+
+function setUrlRoom(code) {
+  const u = new URL(location.href);
+  u.search = '';
+  if (code) u.searchParams.set('r', code);
+  for (const k of ['test', 'emu']) if (params.get(k)) u.searchParams.set(k, params.get(k));
+  history.replaceState(null, '', u);
+}
+
+const SOURCE_NAME = { youtube: 'YouTube', spotify: 'Spotify', tidal: 'TIDAL', fake: 'Test' };
+
+function itemTitle(it) {
+  if (it.title) return it.title;
+  return { youtube: 'YouTube video', spotify: 'Spotify song', tidal: 'TIDAL song', fake: it.ref }[it.source] || 'Song';
+}
+
+function openUrl(it) {
+  if (it.source === 'youtube') return `https://www.youtube.com/watch?v=${it.ref}`;
+  if (it.source === 'spotify') return `https://open.spotify.com/track/${it.ref}`;
+  if (it.source === 'tidal') return tidalUrl(it.ref);
+  return null;
+}
+
+function openDialog(id) {
+  const d = $(id);
+  if (!d.open) d.showModal();
+}
+
+function closeDialog(id) {
+  const d = $(id);
+  if (d.open) d.close();
+}
+
+// ---------------------------------------------------------------- start-up
+
+async function boot() {
+  wireStaticUi();
+
+  // Back from Spotify sign-in?
+  const spotifyResult = await finishSpotifyLogin().catch(() => 'token-failed');
+  if (spotifyResult === true) toast('Spotify connected');
+  else if (spotifyResult === 'denied') toast('Spotify was not connected');
+  else if (spotifyResult && spotifyResult !== false) toast('Spotify sign-in failed. Please try again.');
+
+  // Shared from another app (Android share sheet)?
+  const shared = params.get('url') || params.get('text') || '';
+  if (shared) localStorage.setItem(LS.share, shared);
+
+  if (!backendConfigured()) {
+    show('home');
+    $('setup-warning').hidden = false;
+    $('btn-start').disabled = true;
+    return;
+  }
+
+  let code = (params.get('r') || '').toUpperCase();
+  const last = safeJson(localStorage.getItem(LS.room));
+  if (!CODE_RE.test(code) && last && (spotifyResult || shared)) code = last.code; // returning from Spotify or a share
+  if (CODE_RE.test(code)) {
+    const name = localStorage.getItem(LS.name);
+    if (name && last && last.code === code) {
+      await enterRoom(code, name);
+    } else {
+      askName(code);
+    }
+    return;
+  }
+  show('home');
+  if (shared) toast('Start or join a Jam, then your song is added.', 4000);
+}
+
+function safeJson(s) {
+  try { return JSON.parse(s); } catch { return null; }
+}
+
+// ---------------------------------------------------------------- home & name
+
+let pendingCode = null; // null = creating a new Jam
+
+function askName(code) {
+  pendingCode = code;
+  $('name-title').textContent = code ? `Join Jam ${code}` : 'Start a Jam';
+  $('btn-name').textContent = code ? 'Join' : 'Start';
+  $('name-input').value = localStorage.getItem(LS.name) || '';
+  show('name');
+  setTimeout(() => $('name-input').focus(), 50);
+}
+
+async function onNameSubmit(e) {
+  e.preventDefault();
+  const name = $('name-input').value.trim().slice(0, 40);
+  if (!name) return;
+  localStorage.setItem(LS.name, name);
+  $('btn-name').disabled = true;
+  try {
+    await initBackend();
+    let code = pendingCode;
+    if (!code) code = await createRoom();
+    await enterRoom(code, name);
+  } catch (err) {
+    console.error(err);
+    toast(err.message || 'Something went wrong. Please try again.');
+    show(pendingCode ? 'name' : 'home');
+  } finally {
+    $('btn-name').disabled = false;
+  }
+}
+
+function onJoinSubmit(e) {
+  e.preventDefault();
+  const code = $('join-code').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!CODE_RE.test(code)) { toast('A Jam code has 6 letters and numbers.'); return; }
+  askName(code);
+}
+
+// ---------------------------------------------------------------- room
+
+async function enterRoom(code, name) {
+  await initBackend();
+  if (!(await roomExists(code))) {
+    localStorage.removeItem(LS.room);
+    setUrlRoom(null);
+    show('home');
+    toast(`There is no Jam with the code ${code}.`, 4000);
+    return;
+  }
+  room = new Room(code);
+  await room.join(name, { spotify: spotifyLoggedIn() });
+  localStorage.setItem(LS.room, JSON.stringify({ code }));
+  setUrlRoom(code);
+  $('room-code').textContent = code;
+  show('room');
+
+  const sources = {
+    youtube: new YouTubeSource({
+      mount: $('yt-mount'),
+      onEnded: (id) => engine?.ended(id),
+      onMeta: (id, m) => room.fillMeta(id, m),
+      onUnplayable: (id, reason) => { toast(`Skipped: ${reason}`, 4000); room.markUnplayable(id, reason); },
+      onStatus: (s) => engine?.sourceStatus('youtube', s),
+    }),
+    spotify: new SpotifySource({
+      onStatus: (s) => engine?.sourceStatus('spotify', s),
+      onMeta: (id, m) => room.fillMeta(id, m),
+    }),
+    tidal: new TidalSource({ onStatus: (s) => engine?.sourceStatus('tidal', s) }),
+  };
+  if (TEST) {
+    sources.fake = new FakeSource({ onEnded: (id) => engine?.ended(id), onMeta: (id, m) => room.fillMeta(id, m) });
+  }
+  engine = new Engine(room, sources, { onStatus: renderStatus });
+  room.subscribe((data, key) => {
+    if (key === 'queue') { renderQueue(); fillMissingMeta(); }
+    if (key === 'members') renderMembers();
+    renderNow();
+    engine.tick();
+  });
+  onConnectionChange((c) => { $('offline').hidden = c; });
+  keepAwake();
+  renderSpotifyButton();
+  window.__jam = { room, engine, serverNow }; // for automated tests
+
+  const pendingShare = localStorage.getItem(LS.share);
+  if (pendingShare) {
+    localStorage.removeItem(LS.share);
+    await addFromText(pendingShare, {});
+  }
+}
+
+async function leaveRoom() {
+  if (!room) return;
+  engine?.destroy();
+  engine = null;
+  await room.leave().catch(() => {});
+  room = null;
+  localStorage.removeItem(LS.room);
+  setUrlRoom(null);
+  wakeLock?.release?.().catch(() => {});
+  wakeLock = null;
+  $('yt-mount').replaceChildren();
+  show('home');
+}
+
+// Spotify songs added by someone without Spotify have no title yet: fill them in.
+async function fillMissingMeta() {
+  if (!room || !spotifyLoggedIn()) return;
+  for (const it of room.queue) {
+    if (it.source !== 'spotify' || it.durationMs || filledMeta.has(it.id)) continue;
+    filledMeta.add(it.id);
+    try { await room.fillMeta(it.id, await spotifyTrackMeta(it.ref)); } catch { /* try again next session */ }
+  }
+}
+
+// ---------------------------------------------------------------- rendering
+
+function currentItem() {
+  const pb = room?.data.playback;
+  if (!pb || !pb.itemId || pb.ended) return null;
+  return room.itemById(pb.itemId);
+}
+
+function renderNow() {
+  if (!room) return;
+  const pb = room.data.playback;
+  const it = currentItem();
+  const hasQueue = room.queue.length > 0;
+  $('btn-play').disabled = !hasQueue;
+  $('btn-next').disabled = !it;
+  $('btn-prev').disabled = !it;
+  const playing = !!(pb && pb.playing && it);
+  // SVG elements have no .hidden property: toggle the attribute itself.
+  $('ic-play').toggleAttribute('hidden', playing);
+  $('ic-pause').toggleAttribute('hidden', !playing);
+  $('btn-play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+
+  if (!it) {
+    $('now-title').textContent = pb?.ended ? 'The queue has ended' : 'Nothing playing';
+    $('now-sub').textContent = pb?.ended ? 'Add a song to keep the Jam going' : 'Add a song to start the Jam';
+    $('art').hidden = true;
+    $('art-empty').hidden = false;
+    $('seek').disabled = true;
+    return;
+  }
+  $('now-title').textContent = itemTitle(it);
+  $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  const isVideo = it.source === 'youtube';
+  $('art').hidden = isVideo || !it.thumb;
+  $('art-empty').hidden = isVideo || !!it.thumb;
+  if (!isVideo && it.thumb && $('art').getAttribute('src') !== it.thumb) $('art').src = it.thumb;
+  $('seek').disabled = !it.durationMs || it.source === 'tidal';
+}
+
+// Runs continuously: progress bar and countdown.
+function frame() {
+  if (room && !$('view-room').hidden) {
+    const pb = room.data.playback;
+    const it = currentItem();
+    const pos = it ? expectedPosition(pb, serverNow()) : 0;
+    const dur = it?.durationMs || 0;
+    if (!seeking) {
+      const v = dur ? Math.min(1000, Math.max(0, Math.round((pos / dur) * 1000))) : 0;
+      $('seek').value = String(v);
+      $('seek').style.setProperty('--p', `${v / 10}%`);
+      $('t-pos').textContent = fmt(pos);
+    }
+    $('t-dur').textContent = dur ? fmt(dur) : '';
+    const cd = $('countdown');
+    const showCd = it && pb.playing && pos < -400;
+    cd.hidden = !showCd;
+    if (showCd) cd.textContent = String(Math.ceil(-pos / 1000));
+  }
+  requestAnimationFrame(frame);
+}
+
+function renderQueue() {
+  const list = $('queue');
+  const q = room.queue;
+  const pb = room.data.playback;
+  const curIdx = pb?.ended ? q.length : q.findIndex((x) => x.id === pb?.itemId);
+  $('queue-empty').hidden = q.length > 0;
+  list.replaceChildren(...q.map((it, i) => {
+    const li = document.createElement('li');
+    li.className = 'qitem';
+    if (it.id === pb?.itemId && !pb?.ended) li.classList.add('current');
+    else if (curIdx >= 0 && i < curIdx) li.classList.add('past');
+    if (it.unplayable) li.classList.add('bad');
+    li.dataset.id = it.id;
+    li.append(thumbEl(it));
+    const text = document.createElement('div');
+    text.className = 'qtext';
+    const t = document.createElement('div');
+    t.className = 'qtitle';
+    t.textContent = (it.id === pb?.itemId && !pb?.ended ? '▶ ' : '') + itemTitle(it);
+    const s = document.createElement('div');
+    s.className = 'qsub';
+    s.textContent = it.unplayable ? `Can't play: ${it.unplayable}` : [it.artist, it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+    text.append(t, s);
+    li.append(text, badgeEl(it.source));
+    li.addEventListener('click', () => openItemMenu(it.id));
+    return li;
+  }));
+}
+
+function thumbEl(it) {
+  if (it.thumb) {
+    const img = document.createElement('img');
+    img.className = 'thumb';
+    img.alt = '';
+    img.loading = 'lazy';
+    img.src = it.thumb;
+    return img;
+  }
+  const d = document.createElement('div');
+  d.className = 'thumb';
+  d.textContent = '♪';
+  return d;
+}
+
+function badgeEl(source) {
+  const b = document.createElement('span');
+  b.className = `badge ${source}`;
+  b.textContent = SOURCE_NAME[source] || source;
+  return b;
+}
+
+function renderMembers() {
+  const m = room.data.members || {};
+  const entries = Object.entries(m);
+  $('member-count').textContent = String(Math.max(1, entries.length));
+  $('members').replaceChildren(...entries.map(([uid, v]) => {
+    const li = document.createElement('li');
+    const n = document.createElement('span');
+    n.textContent = v.name + (uid === myUid() ? ' (you)' : '');
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = v.spotify ? 'Spotify connected' : '';
+    li.append(n, tag);
+    return li;
+  }));
+}
+
+function renderStatus(s) {
+  const box = $('status');
+  if (!s) { box.hidden = true; return; }
+  box.hidden = false;
+  $('status-text').textContent = s.text;
+  const link = $('status-link');
+  const btn = $('status-btn');
+  link.hidden = true;
+  btn.hidden = true;
+  link.target = '_blank'; // the spotify: app link below must open in place instead
+  if (s.link) {
+    link.hidden = false;
+    link.href = s.link;
+    link.textContent = 'Open in TIDAL';
+  } else if (s.kind === 'spotify-connect') {
+    btn.hidden = !spotifyConfigured();
+    btn.textContent = 'Connect Spotify';
+    btn.onclick = () => startSpotifyLogin();
+  } else if (s.kind === 'spotify-open') {
+    link.hidden = false;
+    link.href = 'spotify:';
+    link.target = '_self';
+    link.textContent = 'Open Spotify';
+  }
+}
+
+function renderSpotifyButton() {
+  const b = $('btn-spotify');
+  b.hidden = !spotifyConfigured() || spotifyLoggedIn();
+  $('btn-spotify-out').hidden = !spotifyLoggedIn();
+}
+
+// ---------------------------------------------------------------- invite
+
+function openInvite() {
+  const link = roomLink(room.code);
+  const qr = qrcode(0, 'M');
+  qr.addData(link);
+  qr.make();
+  $('qr').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0, scalable: true });
+  $('invite-code').textContent = room.code;
+  $('btn-share').hidden = !navigator.share;
+  openDialog('dlg-invite');
+}
+
+async function shareLink() {
+  const url = roomLink(room.code);
+  try {
+    await navigator.share({ title: 'Join my Jam', text: `Join my Jam and listen with me (code ${room.code})`, url });
+  } catch { /* cancelled */ }
+}
+
+async function copyLink() {
+  const url = roomLink(room.code);
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Link copied');
+  } catch {
+    prompt('Copy this link:', url);
+  }
+}
+
+// ---------------------------------------------------------------- adding songs
+
+let searchTimer = 0;
+let searchSeq = 0;
+
+function openAdd() {
+  $('add-input').value = '';
+  $('add-error').hidden = true;
+  $('results').replaceChildren();
+  $('tidal-title').hidden = true;
+  $('tidal-title').value = '';
+  const s = searchAvailable();
+  const what = [s.spotify && 'Spotify', s.youtube && 'YouTube'].filter(Boolean).join(' and ');
+  $('add-input').placeholder = what ? `Search ${what}, or paste a link` : 'Paste a link';
+  openDialog('dlg-add');
+  setTimeout(() => $('add-input').focus(), 50);
+}
+
+function onAddInput() {
+  const v = $('add-input').value.trim();
+  $('add-error').hidden = true;
+  const parsed = parseLink(v);
+  $('tidal-title').hidden = parsed.source !== 'tidal';
+  clearTimeout(searchTimer);
+  const s = searchAvailable();
+  if (!v || parsed.source || /^https?:|^spotify:/i.test(v) || !(s.spotify || s.youtube)) {
+    $('results').replaceChildren();
+    return;
+  }
+  searchTimer = setTimeout(() => runSearch(v), 350);
+}
+
+async function runSearch(q) {
+  const seq = ++searchSeq;
+  const res = await search(q);
+  if (seq !== searchSeq) return;
+  $('results').replaceChildren(...res.map((r) => {
+    const li = document.createElement('li');
+    li.className = 'qitem';
+    li.append(thumbEl(r));
+    const text = document.createElement('div');
+    text.className = 'qtext';
+    const t = document.createElement('div');
+    t.className = 'qtitle';
+    t.textContent = r.title;
+    const s = document.createElement('div');
+    s.className = 'qsub';
+    s.textContent = r.artist || '';
+    text.append(t, s);
+    li.append(text, badgeEl(r.source));
+    li.addEventListener('click', async () => {
+      await room.addItem(r);
+      toast(`Added “${r.title}”`);
+      closeDialog('dlg-add');
+    });
+    return li;
+  }));
+}
+
+async function onAddSubmit(e) {
+  e.preventDefault();
+  const v = $('add-input').value.trim();
+  if (!v) return;
+  const parsed = parseLink(v);
+  if (parsed.error && !(TEST && /^fake:\d+$/.test(v))) {
+    const s = searchAvailable();
+    if ((s.spotify || s.youtube) && !/^https?:|^spotify:/i.test(v)) { runSearch(v); return; }
+    $('add-error').textContent = parsed.error;
+    $('add-error').hidden = false;
+    return;
+  }
+  const ok = await addFromText(v, { title: $('tidal-title').value.trim() });
+  if (ok) closeDialog('dlg-add');
+}
+
+async function addFromText(text, extra) {
+  let parsed = parseLink(text);
+  if (TEST && /^fake:\d+$/.test(text.trim())) parsed = { source: 'fake', ref: text.trim() };
+  if (parsed.error) { toast(parsed.error, 4000); return false; }
+  const meta = await lookup(parsed, extra);
+  await room.addItem(meta);
+  toast(`Added ${meta.title ? `“${meta.title}”` : `a ${SOURCE_NAME[meta.source]} song`}`);
+  return true;
+}
+
+// ---------------------------------------------------------------- item menu
+
+let menuItemId = null;
+
+function openItemMenu(id) {
+  const it = room.itemById(id);
+  if (!it) return;
+  menuItemId = id;
+  $('item-title').textContent = itemTitle(it);
+  $('item-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  const url = openUrl(it);
+  $('item-open').hidden = !url;
+  if (url) { $('item-open').href = url; $('item-open').textContent = `Open in ${SOURCE_NAME[it.source]}`; }
+  const isCurrent = room.data.playback?.itemId === id && !room.data.playback?.ended;
+  $('item-next').hidden = isCurrent;
+  $('item-play').hidden = !!it.unplayable;
+  openDialog('dlg-item');
+}
+
+// ---------------------------------------------------------------- misc
+
+async function keepAwake() {
+  try {
+    if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+    }
+  } catch { /* not allowed right now: retried when the page is shown again */ }
+}
+
+function wireStaticUi() {
+  $('btn-start').addEventListener('click', () => askName(null));
+  $('form-join').addEventListener('submit', onJoinSubmit);
+  $('form-name').addEventListener('submit', onNameSubmit);
+  $('btn-name-back').addEventListener('click', () => { setUrlRoom(null); show('home'); });
+  $('btn-leave').addEventListener('click', () => { if (confirm('Leave this Jam?')) leaveRoom(); });
+  $('btn-invite').addEventListener('click', openInvite);
+  $('btn-share').addEventListener('click', shareLink);
+  $('btn-copy').addEventListener('click', copyLink);
+  $('btn-members').addEventListener('click', () => openDialog('dlg-members'));
+  $('btn-add').addEventListener('click', openAdd);
+  $('form-add').addEventListener('submit', onAddSubmit);
+  $('add-input').addEventListener('input', onAddInput);
+  $('btn-play').addEventListener('click', () => {
+    const pb = room.data.playback;
+    if (!pb || !pb.itemId || pb.ended) {
+      const first = room.queue.find((q) => !q.unplayable);
+      if (first) room.playItem(first.id);
+    } else {
+      room.togglePlay();
+    }
+  });
+  $('btn-next').addEventListener('click', () => room.next());
+  $('btn-prev').addEventListener('click', () => room.prev());
+  const seek = $('seek');
+  seek.addEventListener('input', () => {
+    seeking = true;
+    const dur = currentItem()?.durationMs || 0;
+    $('t-pos').textContent = fmt((seek.value / 1000) * dur);
+    seek.style.setProperty('--p', `${seek.value / 10}%`);
+  });
+  seek.addEventListener('change', async () => {
+    const dur = currentItem()?.durationMs || 0;
+    if (dur) await room.seekTo((seek.value / 1000) * dur);
+    seeking = false;
+  });
+  $('btn-spotify').addEventListener('click', () => startSpotifyLogin());
+  $('btn-spotify-out').addEventListener('click', async () => {
+    spotifyLogout();
+    renderSpotifyButton();
+    await room?.setServices({ spotify: false });
+    closeDialog('dlg-members');
+    toast('Spotify disconnected');
+  });
+  $('item-play').addEventListener('click', () => { room.playItem(menuItemId); closeDialog('dlg-item'); });
+  $('item-next').addEventListener('click', () => { room.moveNext(menuItemId); closeDialog('dlg-item'); toast('Plays next'); });
+  $('item-remove').addEventListener('click', () => { room.removeItem(menuItemId); closeDialog('dlg-item'); });
+  for (const b of document.querySelectorAll('[data-close]')) {
+    b.addEventListener('click', () => b.closest('dialog').close());
+  }
+  // tap on the dark backdrop closes a sheet
+  for (const d of document.querySelectorAll('dialog')) {
+    d.addEventListener('click', (e) => {
+      if (e.target !== d) return;
+      const r = d.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) d.close();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && room) {
+      keepAwake();
+      renderSpotifyButton();
+      engine?.tick();
+    }
+  });
+  requestAnimationFrame(frame);
+}
+
+if ('serviceWorker' in navigator && !TEST) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+boot().catch((e) => {
+  console.error(e);
+  show('home');
+  toast('Jam could not start. Check your connection and reload.', 6000);
+});

@@ -1,0 +1,30 @@
+{
+  "rules": {
+    "rooms": {
+      "$code": {
+        ".read": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",
+        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",
+        "meta": {
+          ".validate": "newData.hasChildren(['createdAt', 'createdBy'])"
+        },
+        "members": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid",
+            ".validate": "!newData.exists() || (newData.child('name').isString() && newData.child('name').val().length <= 40)"
+          }
+        },
+        "queue": {
+          "$item": {
+            ".validate": "!newData.exists() || (newData.hasChildren(['source', 'ref', 'order']) && newData.child('source').val().matches(/^(youtube|spotify|tidal|fake)$/) && newData.child('ref').isString() && newData.child('ref').val().length <= 64)",
+            "title": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "artist": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "thumb": { ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')" }
+          }
+        },
+        "playback": {
+          ".validate": "!newData.exists() || newData.hasChildren(['itemId', 'playing', 'positionMs', 'at', 'rev'])"
+        }
+      }
+    }
+  }
+}

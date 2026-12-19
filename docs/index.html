@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0f13">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Jam">
+<meta name="description" content="Listen together, in sync. YouTube, Spotify and TIDAL.">
+<title>Jam</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<main id="app">
+
+  <section id="view-home" class="view center" hidden>
+    <img class="logo" src="icons/icon-192.png" alt="" width="88" height="88">
+    <h1>Jam</h1>
+    <p class="tagline">Listen together, in sync.</p>
+    <button id="btn-start" class="btn primary big" type="button">Start a Jam</button>
+    <form id="form-join" class="join-row" autocomplete="off">
+      <input id="join-code" inputmode="text" autocapitalize="characters" spellcheck="false" maxlength="6" placeholder="Code" aria-label="Jam code">
+      <button class="btn" type="submit">Join</button>
+    </form>
+    <p class="hint">Works with YouTube, Spotify and TIDAL.</p>
+    <p id="setup-warning" class="warn" hidden>This copy of Jam isn't set up yet.</p>
+  </section>
+
+  <section id="view-name" class="view center" hidden>
+    <h2 id="name-title">Join the Jam</h2>
+    <form id="form-name" class="stack">
+      <input id="name-input" maxlength="40" placeholder="Your name" autocomplete="nickname" aria-label="Your name" required>
+      <button id="btn-name" class="btn primary big" type="submit">Join</button>
+    </form>
+    <button id="btn-name-back" class="btn link" type="button">Back</button>
+  </section>
+
+  <section id="view-room" class="view" hidden>
+    <header class="topbar">
+      <button id="btn-leave" class="icon-btn" type="button" aria-label="Leave Jam">
+        <svg viewBox="0 0 24 24" width="24" height="24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="room-title">Jam <span id="room-code"></span></div>
+      <button id="btn-members" class="chip" type="button" aria-label="People in this Jam">
+        <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="8" r="4" fill="currentColor"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6" fill="currentColor"/></svg>
+        <span id="member-count">1</span>
+      </button>
+      <button id="btn-invite" class="btn primary small" type="button">Invite</button>
+    </header>
+
+    <div id="offline" class="banner" hidden>Reconnecting…</div>
+
+    <div id="now" class="card">
+      <div id="media" class="media">
+        <div id="yt-mount" class="yt" hidden></div>
+        <img id="art" class="art" alt="" hidden>
+        <div id="art-empty" class="art-empty">♪</div>
+        <div id="countdown" class="countdown" hidden></div>
+      </div>
+      <div class="now-meta">
+        <div id="now-title" class="now-title">Nothing playing</div>
+        <div id="now-sub" class="now-sub">Add a song to start the Jam</div>
+      </div>
+      <div class="progress">
+        <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position" disabled>
+        <div class="times"><span id="t-pos">0:00</span><span id="t-dur"></span></div>
+      </div>
+      <div class="controls">
+        <button id="btn-prev" class="icon-btn" type="button" aria-label="Previous">
+          <svg viewBox="0 0 24 24" width="30" height="30"><path d="M6 5h2v14H6zM20 5v14L9 12z" fill="currentColor"/></svg>
+        </button>
+        <button id="btn-play" class="play-btn" type="button" aria-label="Play">
+          <svg id="ic-play" viewBox="0 0 24 24" width="34" height="34"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+          <svg id="ic-pause" viewBox="0 0 24 24" width="34" height="34" hidden><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+        </button>
+        <button id="btn-next" class="icon-btn" type="button" aria-label="Next">
+          <svg viewBox="0 0 24 24" width="30" height="30"><path d="M16 5h2v14h-2zM4 5v14l11-7z" fill="currentColor"/></svg>
+        </button>
+      </div>
+      <div id="status" class="status" hidden>
+        <span id="status-text"></span>
+        <a id="status-link" class="btn small" target="_blank" rel="noopener" hidden></a>
+        <button id="status-btn" class="btn small primary" type="button" hidden></button>
+      </div>
+    </div>
+
+    <div class="section-head">
+      <h3>Queue</h3>
+      <button id="btn-spotify" class="chip spotify" type="button" hidden>Connect Spotify</button>
+    </div>
+    <ol id="queue" class="queue"></ol>
+    <p id="queue-empty" class="hint center-text">No songs yet. Tap <b>Add song</b>.</p>
+    <div class="fab-space"></div>
+    <button id="btn-add" class="fab" type="button">+ Add song</button>
+  </section>
+
+  <dialog id="dlg-invite" class="sheet">
+    <h3>Invite friends</h3>
+    <p class="hint">Scan the code or send the link. No account needed.</p>
+    <div id="qr" class="qr" role="img" aria-label="QR code for the Jam link"></div>
+    <div class="code-big" id="invite-code"></div>
+    <div class="row">
+      <button id="btn-share" class="btn primary" type="button">Share link</button>
+      <button id="btn-copy" class="btn" type="button">Copy link</button>
+    </div>
+    <button class="btn link close" type="button" data-close>Done</button>
+  </dialog>
+
+  <dialog id="dlg-add" class="sheet tall">
+    <h3>Add a song</h3>
+    <form id="form-add" class="add-row" autocomplete="off">
+      <input id="add-input" type="search" enterkeyhint="go" placeholder="Paste a link" aria-label="Paste a link or search">
+      <button class="btn primary" type="submit">Add</button>
+    </form>
+    <input id="tidal-title" class="tidal-title" maxlength="120" placeholder="TIDAL song name (optional)" hidden>
+    <p id="add-error" class="error" hidden></p>
+    <p id="add-help" class="hint">In YouTube, Spotify or TIDAL tap <b>Share → Copy link</b>, then paste it here.</p>
+    <ul id="results" class="results"></ul>
+    <button class="btn link close" type="button" data-close>Close</button>
+  </dialog>
+
+  <dialog id="dlg-members" class="sheet">
+    <h3>In this Jam</h3>
+    <ul id="members" class="members"></ul>
+    <button id="btn-spotify-out" class="btn link" type="button" hidden>Disconnect Spotify</button>
+    <button class="btn link close" type="button" data-close>Close</button>
+  </dialog>
+
+  <dialog id="dlg-item" class="sheet">
+    <h3 id="item-title"></h3>
+    <p id="item-sub" class="hint"></p>
+    <div class="stack">
+      <button id="item-play" class="btn primary" type="button">Play now</button>
+      <button id="item-next" class="btn" type="button">Play next</button>
+      <a id="item-open" class="btn" target="_blank" rel="noopener">Open in app</a>
+      <button id="item-remove" class="btn danger" type="button">Remove from queue</button>
+    </div>
+    <button class="btn link close" type="button" data-close>Cancel</button>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</main>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

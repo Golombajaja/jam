@@ -1,0 +1,485 @@
+// End-to-end tests: several simulated phones in one Jam, against the local
+// Firebase emulator, with YouTube and Spotify replaced by mocks (test/mocks.mjs).
+import { chromium, devices } from 'playwright';
+import assert from 'node:assert/strict';
+import { TEST_CONFIG, YT_MOCK, SpotifyMock, PNG } from './mocks.mjs';
+
+const BASE = 'http://127.0.0.1:8080/jam/';
+const Q = '?test=1&emu=127.0.0.1:9000';
+const only = process.argv[2];
+let failures = 0;
+const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
+
+async function phone(name, deviceName, { spotify, ytBlock = false } = {}) {
+  const context = await browser.newContext({ ...devices[deviceName], serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
+  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: TEST_CONFIG }));
+  await context.route('https://www.youtube.com/iframe_api', (r) => r.fulfill({ contentType: 'text/javascript', body: YT_MOCK }));
+  await context.route('https://i.ytimg.com/**', (r) => r.fulfill({ contentType: 'image/png', body: PNG }));
+  const sp = spotify || new SpotifyMock();
+  await sp.install(context);
+  if (ytBlock) await context.addInitScript(() => { window.__ytBlockPlay = true; });
+  const page = await context.newPage();
+  page.errors = [];
+  page.on('pageerror', (e) => page.errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') page.errors.push(m.text()); });
+  page.on('dialog', (d) => d.accept());
+  page.label = name;
+  page.sp = sp;
+  page.ctx = context;
+  return page;
+}
+
+async function startJam(page, name) {
+  await page.goto(BASE + Q);
+  await page.click('#btn-start');
+  await page.fill('#name-input', name);
+  await page.click('#btn-name');
+  await page.waitForSelector('#view-room:not([hidden])');
+  return page.textContent('#room-code');
+}
+
+async function joinJam(page, code, name) {
+  await page.goto(`${BASE}${Q}&r=${code}`);
+  await page.waitForSelector('#view-name:not([hidden])');
+  assert.equal(await page.textContent('#name-title'), `Join Jam ${code}`);
+  await page.fill('#name-input', name);
+  await page.click('#btn-name');
+  await page.waitForSelector('#view-room:not([hidden])');
+}
+
+async function addSong(page, text, extra) {
+  await page.click('#btn-add');
+  await page.fill('#add-input', text);
+  if (extra?.tidalTitle) await page.fill('#tidal-title', extra.tidalTitle);
+  await page.click('#form-add button[type=submit]');
+  await page.waitForFunction(() => !document.getElementById('dlg-add').open);
+}
+
+// state helpers evaluated in the page
+const pb = (p) => p.evaluate(() => window.__jam.room.data.playback);
+const expected = (p) => p.evaluate(() => {
+  const { room, serverNow } = window.__jam;
+  const b = room.data.playback;
+  if (!b || !b.itemId) return 0;
+  return b.playing ? b.positionMs + (serverNow() - b.at) : b.positionMs;
+});
+const fakePos = (p) => p.evaluate(() => (window.__fake && window.__fake.item ? window.__fake.pos() : null));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, what, timeout = 8000) {
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < timeout) {
+    try { last = await fn(); if (last) return last; } catch (e) { last = e; }
+    await sleep(100);
+  }
+  throw new Error(`Timed out waiting for: ${what} (last: ${last})`);
+}
+
+// Positions of several phones sampled at the same moment, expressed as offsets
+// from the shared timeline (ms). Each phone's sample is compared with its own clock.
+async function offsets(phones, getPos = fakePos) {
+  return Promise.all(phones.map(async (p) => {
+    const [pos, exp] = await Promise.all([getPos(p), expected(p)]);
+    return Math.round(pos - exp);
+  }));
+}
+
+async function test(name, fn) {
+  if (only && !name.toLowerCase().includes(only.toLowerCase())) return;
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`✓ ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+  } catch (e) {
+    failures++;
+    console.log(`✗ ${name}\n   ${e.stack.split('\n').slice(0, 4).join('\n   ')}`);
+  }
+}
+
+function noErrors(...pages) {
+  for (const p of pages) {
+    // Expected API answers (e.g. Spotify 404 "no active device") are logged by Chrome as
+    // "Failed to load resource"; the app handles them, so only real script errors count.
+    const errs = p.errors.filter((e) => !/favicon|Failed to load resource/.test(e));
+    assert.deepEqual(errs, [], `${p.label} had page errors: ${errs.join(" | ")}`);
+  }
+}
+
+async function closeAll(...pages) {
+  for (const p of pages) await p.ctx.close();
+}
+
+// ======================================================================= tests
+
+await test('Start, invite by link, join, presence', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  assert.match(code, /^[A-HJ-NP-Z2-9]{6}$/);
+  assert.equal(new URL(a.url()).searchParams.get('r'), code, 'URL holds the room code');
+  await a.click('#btn-invite');
+  assert.ok(await a.isVisible('#qr svg'), 'QR code shown');
+  assert.equal(await a.textContent('#invite-code'), code);
+  await a.click('#dlg-invite [data-close]');
+  await joinJam(b, code, 'Ben');
+  await waitFor(async () => (await a.textContent('#member-count')) === '2', 'A sees 2 people');
+  await b.click('#btn-members');
+  const names = await b.$$eval('#members li', (l) => l.map((x) => x.textContent));
+  assert.ok(names.some((n) => n.includes('Ana')) && names.some((n) => n.includes('Ben (you)')), names.join());
+  await b.click('#dlg-members [data-close]');
+  // B closes the app: A sees 1 person
+  await b.ctx.close();
+  await waitFor(async () => (await a.textContent('#member-count')) === '1', 'A sees 1 person after B left');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Join with typed code, wrong code, remembered name on reload', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await b.goto(BASE + Q);
+  await b.fill('#join-code', 'ZZZZZ2');
+  await b.click('#form-join button');
+  await b.fill('#name-input', 'Ben');
+  await b.click('#btn-name');
+  await waitFor(async () => (await b.isVisible('#view-home')) && (await b.textContent('#toast')).includes('no Jam'), 'wrong code message');
+  await b.fill('#join-code', code.toLowerCase());
+  await b.click('#form-join button');
+  assert.equal(await b.inputValue('#name-input'), 'Ben', 'name remembered');
+  await b.click('#btn-name');
+  await b.waitForSelector('#view-room:not([hidden])');
+  await b.reload();
+  await b.waitForSelector('#view-room:not([hidden])', { timeout: 8000 });
+  assert.equal(await b.textContent('#room-code'), code, 'reload goes straight back into the Jam');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Sync: 3 phones stay together through play, pause, seek, skip, auto-advance', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const c = await phone('C', 'iPhone SE');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await joinJam(c, code, 'Cleo');
+  const all = [a, b, c];
+  await addSong(a, 'fake:20000');
+  await addSong(b, 'fake:6000');
+  await addSong(c, 'fake:5000');
+  await waitFor(async () => (await c.$$('#queue li')).length === 3, 'queue has 3 songs on C');
+  // countdown then playback
+  await waitFor(async () => (await expected(a)) > 1000, 'playing');
+  assert.ok(await b.isVisible('#ic-pause') && !(await b.isVisible('#ic-play')), 'pause icon while playing');
+  let worst = 0;
+  for (let i = 0; i < 6; i++) {
+    await sleep(400);
+    const o = await offsets(all);
+    worst = Math.max(worst, ...o.map(Math.abs));
+  }
+  console.log(`   playing: worst offset from shared timeline ${worst} ms`);
+  assert.ok(worst <= 400, `phones drifted ${worst} ms`);
+  // B pauses: everyone pauses at the same spot
+  await b.click('#btn-play');
+  await waitFor(async () => (await pb(c)).playing === false, 'C sees pause');
+  await sleep(1200);
+  const pausedAt = await Promise.all(all.map(fakePos));
+  const spread = Math.max(...pausedAt) - Math.min(...pausedAt);
+  console.log(`   paused positions spread: ${Math.round(spread)} ms`);
+  assert.ok(spread <= 400, `paused spread ${spread}`);
+  assert.ok(await a.isVisible('#ic-play'), 'A shows play icon while paused');
+  assert.ok(!(await a.isVisible('#ic-pause')), 'A hides pause icon while paused');
+  // C seeks to 15 s
+  await c.evaluate(() => window.__jam.room.seekTo(15000));
+  await sleep(1200);
+  const afterSeek = await Promise.all(all.map(fakePos));
+  assert.ok(afterSeek.every((x) => Math.abs(x - 15000) < 400), `after seek: ${afterSeek}`);
+  // A resumes
+  await a.click('#btn-play');
+  await sleep(1500);
+  const o2 = await offsets(all);
+  assert.ok(o2.every((x) => Math.abs(x) <= 400), `after resume ${o2}`);
+  // skip to song 2 from C
+  const first = (await pb(a)).itemId;
+  await c.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId !== first, 'A moved to song 2');
+  // song 2 (6 s) and song 3 (5 s) end by themselves; then the queue ends
+  await waitFor(async () => (await pb(b)).ended === true, 'queue ended', 20000);
+  assert.equal(await a.textContent('#now-title'), 'The queue has ended');
+  // adding a song after the end starts it right away
+  await addSong(b, 'fake:4000');
+  await waitFor(async () => (await pb(a)).playing === true && !(await pb(a)).ended, 'new song starts after end');
+  // prev within 3 s goes back a song; later restarts
+  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  assert.equal((await pb(a)).itemId, q[3]);
+  await sleep(1600);
+  await a.click('#btn-prev');
+  await waitFor(async () => (await pb(c)).itemId === q[2], 'prev went back');
+  noErrors(...all);
+  await closeAll(...all);
+});
+
+await test('Two phones pressing Next at the same moment skip only one song', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:30000', 'fake:30000', 'fake:30000']) await addSong(a, s);
+  await waitFor(async () => (await b.$$('#queue li')).length === 3, 'B has queue');
+  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  await Promise.all([a.click('#btn-next'), b.click('#btn-next')]);
+  await sleep(1500);
+  assert.equal((await pb(a)).itemId, q[1], 'only one skip');
+  assert.equal((await pb(b)).itemId, q[1]);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Queue: play next, play now, remove (also the playing song)', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  for (const s of ['fake:30000', 'fake:30001', 'fake:30002', 'fake:30003']) await addSong(a, s);
+  await waitFor(async () => (await a.$$('#queue li')).length === 4, 'queue 4');
+  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  // move last to play next
+  await a.click(`#queue li[data-id="${q[3]}"]`);
+  await a.click('#item-next');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.map((x) => x.id)))[1] === q[3], 'moved to next');
+  // play song 3 now
+  await a.click(`#queue li[data-id="${q[2]}"]`);
+  await a.click('#item-play');
+  await waitFor(async () => (await pb(a)).itemId === q[2], 'play now');
+  // remove the playing song: Jam moves on
+  await a.click(`#queue li[data-id="${q[2]}"]`);
+  await a.click('#item-remove');
+  await waitFor(async () => { const b = await pb(a); return (b.itemId !== q[2] || b.ended) && (await a.$$('#queue li')).length === 3; }, 'removed playing song');
+  // removing a song that is not playing leaves playback alone
+  await a.click(`#queue li[data-id="${q[0]}"]`);
+  await a.click('#item-play');
+  await waitFor(async () => (await pb(a)).itemId === q[0] && (await expected(a)) > 0, 'playing first');
+  await a.click(`#queue li[data-id="${q[1]}"]`);
+  await a.click('#item-remove');
+  await waitFor(async () => (await a.$$('#queue li')).length === 2, 'removed other song');
+  assert.equal((await pb(a)).itemId, q[0]);
+  noErrors(a);
+  assert.ok(code);
+  await closeAll(a);
+});
+
+await test('Phone that goes offline catches up when back', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'fake:60000');
+  await waitFor(async () => (await expected(b)) > 500, 'B playing');
+  await b.ctx.setOffline(true);
+  await a.evaluate(() => window.__jam.room.seekTo(40000));
+  await sleep(1500);
+  await b.ctx.setOffline(false);
+  await waitFor(async () => Math.abs((await fakePos(b)) - (await expected(a))) < 500, 'B caught up after reconnect', 20000);
+  noErrors(a);
+  await closeAll(a, b);
+});
+
+await test('YouTube: synced playback, title filled in, embed-blocked video skipped', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'https://youtu.be/dQw4w9WgXcQ?si=share');
+  await addSong(b, 'https://www.youtube.com/watch?v=NOEMBED0000');
+  await addSong(b, 'https://music.youtube.com/watch?v=bbbbbbbbbbb&feature=share');
+  const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
+  await waitFor(async () => (await expected(a)) > 1500, 'YouTube playing');
+  await sleep(2500);
+  let worst = 0;
+  for (let i = 0; i < 5; i++) {
+    await sleep(300);
+    worst = Math.max(worst, ...(await offsets([a, b], ytPos)).map(Math.abs));
+  }
+  console.log(`   YouTube worst offset ${worst} ms`);
+  assert.ok(worst <= 450, `YouTube drift ${worst}`);
+  await waitFor(async () => (await a.textContent('#now-title')) === 'Video dQw4w9WgXcQ', 'title from player');
+  const item = await a.evaluate(() => window.__jam.room.queue[0]);
+  assert.equal(item.durationMs, 30000);
+  assert.equal(item.thumb, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg');
+  // jump near the end: the blocked video is skipped and the third plays
+  await a.evaluate(() => window.__jam.room.seekTo(28500));
+  await waitFor(async () => {
+    const q = await b.evaluate(() => window.__jam.room.queue);
+    return q[1].unplayable && (await pb(b)).itemId === q[2].id;
+  }, 'blocked video skipped', 15000);
+  // pause stops the video on both phones
+  await waitFor(async () => (await expected(a)) > 1000, 'third video playing');
+  await a.click('#btn-play');
+  await sleep(800);
+  const st = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.getPlayerState())));
+  assert.deepEqual(st, [2, 2], 'both paused');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('YouTube on a phone that needs a tap: shows hint, tap starts it in sync', async () => {
+  const a = await phone('A', 'iPhone 15', { ytBlock: true });
+  await startJam(a, 'Ana');
+  await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('Tap the video'), 'tap hint', 10000);
+  await a.click('#yt-fake');
+  await waitFor(async () => !(await a.isVisible('#status')), 'hint gone');
+  await sleep(3000);
+  const off = await offsets([a], (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000));
+  assert.ok(Math.abs(off[0]) <= 450, `after tap offset ${off}`);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Spotify: sign-in (PKCE), plays in each phone\'s Spotify app, pause, drift fix, switch to YouTube', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  // Ben has no Spotify yet: adds a Spotify link, title comes from oEmbed
+  await addSong(b, 'https://open.spotify.com/intl-de/track/4cOdK2wGLETKBW3PvgPWqT?si=abc');
+  await waitFor(async () => (await b.textContent('#status-text')).includes('Connect Spotify'), 'B asked to connect');
+  assert.equal(await b.textContent('#now-title'), 'Oembed Song');
+  // Ana connects Spotify from the queue header button
+  await a.click('#btn-spotify');
+  await a.waitForSelector('#view-room:not([hidden])');
+  assert.ok(a.sp.calls.includes('token') && !a.sp.calls.includes('token-rejected'), `PKCE token exchange: ${a.sp.calls}`);
+  assert.equal(a.sp.scope, 'user-read-playback-state user-modify-playback-state');
+  assert.equal(await a.textContent('#room-code'), code, 'back in the same Jam after sign-in');
+  await waitFor(() => a.sp.player.playing && a.sp.player.trackId === '4cOdK2wGLETKBW3PvgPWqT', 'A\'s Spotify plays the track', 10000);
+  // metadata from the Spotify API (Ana is signed in)
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue[0].durationMs)) === 30000, 'duration filled');
+  const off = Math.round(a.sp.pos() - (await expected(a)));
+  console.log(`   Spotify start offset ${off} ms`);
+  assert.ok(Math.abs(off) < 600, `start offset ${off}`);
+  // Ben connects too
+  await b.click('#status-btn');
+  await b.waitForSelector('#view-room:not([hidden])');
+  await waitFor(() => b.sp.player.playing, 'B\'s Spotify plays', 10000);
+  const both = Math.abs(a.sp.pos() - b.sp.pos());
+  console.log(`   Spotify A vs B ${Math.round(both)} ms`);
+  assert.ok(both < 800, `A vs B ${both}`);
+  // someone drags Ben's Spotify off by 5 s: corrected
+  b.sp.player.base -= 5000;
+  await waitFor(() => Math.abs(b.sp.pos() - a.sp.pos()) < 1300, 'drift corrected', 15000);
+  assert.ok(b.sp.calls.some((c) => c.startsWith('PUT /me/player/seek')), 'used seek');
+  // pause from A
+  await a.click('#btn-play');
+  await waitFor(() => !a.sp.player.playing && !b.sp.player.playing, 'both Spotify apps paused');
+  // add a YouTube video and skip to it: Spotify is paused, video plays
+  await a.click('#btn-play');
+  await waitFor(() => a.sp.player.playing, 'resumed');
+  await addSong(a, 'https://youtu.be/aaaaaaaaaaa');
+  await b.click('#btn-next');
+  await waitFor(() => !a.sp.player.playing && !b.sp.player.playing, 'Spotify paused for YouTube');
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'video plays');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Spotify problems are explained: no device, no Premium', async () => {
+  const a = await phone('A', 'iPhone 15', { spotify: new SpotifyMock({ devices: false }) });
+  const b = await phone('B', 'Pixel 7', { spotify: new SpotifyMock({ premium: false }) });
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await a.click('#btn-spotify');
+  await a.waitForSelector('#view-room:not([hidden])');
+  await b.click('#btn-spotify');
+  await b.waitForSelector('#view-room:not([hidden])');
+  await addSong(a, 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+  await waitFor(async () => (await a.textContent('#status-text')).includes('Open the Spotify app'), 'A: open Spotify', 10000);
+  assert.equal(await a.getAttribute('#status-link', 'href'), 'spotify:');
+  await waitFor(async () => (await b.textContent('#status-text')).includes('Premium'), 'B: Premium needed', 10000);
+  // Ana opens Spotify: device appears, playback starts
+  a.sp.devices = true;
+  await waitFor(() => a.sp.player.playing, 'A plays after opening Spotify', 10000);
+  await waitFor(async () => !(await a.isVisible('#status')), 'hint cleared');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Spotify search adds songs; TIDAL songs use a countdown', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await startJam(a, 'Ana');
+  await a.click('#btn-spotify');
+  await a.waitForSelector('#view-room:not([hidden])');
+  await a.click('#btn-add');
+  assert.equal(await a.getAttribute('#add-input', 'placeholder'), 'Search Spotify, or paste a link');
+  await a.fill('#add-input', 'some song');
+  await a.waitForSelector('#results li');
+  await a.click('#results li >> nth=1');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 1, 'search result added');
+  assert.equal(await a.evaluate(() => window.__jam.room.queue[0].ref), 'SEARCH1111111111111111');
+  // TIDAL
+  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: 'My TIDAL Song' });
+  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  await a.click(`#queue li[data-id="${q[1]}"]`);
+  await a.click('#item-play');
+  await waitFor(async () => (await a.textContent('#status-text')).includes('Press play there in'), 'TIDAL countdown');
+  assert.equal(await a.getAttribute('#status-link', 'href'), 'https://tidal.com/browse/track/77646169');
+  assert.equal(await a.textContent('#now-title'), 'My TIDAL Song');
+  await waitFor(async () => (await a.isVisible('#countdown')) && Number(await a.textContent('#countdown')) > 10, 'big countdown with about 15 s to get ready');
+  const pbT = await pb(a);
+  assert.ok(pbT.at - (await a.evaluate(() => window.__jam.serverNow())) > 10000, 'TIDAL start is ~15 s away');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Bad links get a clear message; Android share adds to the Jam', async () => {
+  const a = await phone('A', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'https://open.spotify.com/album/4cOdK2wGLETKBW3PvgPWqT');
+  await a.click('#form-add button[type=submit]');
+  assert.ok((await a.textContent('#add-error')).includes('Only single Spotify songs'));
+  await a.click('#dlg-add [data-close]');
+  // share sheet opens the app with ?text=
+  await a.goto(`${BASE}?test=1&emu=127.0.0.1:9000&text=${encodeURIComponent('Listen https://youtu.be/aaaaaaaaaaa')}`);
+  await a.waitForSelector('#view-room:not([hidden])');
+  assert.equal(await a.textContent('#room-code'), code);
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 1, 'shared song added');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Screenshots of every screen (visual check)', async () => {
+  const a = await phone('A', 'iPhone 15');
+  await a.goto(BASE + Q);
+  await a.waitForSelector('#view-home:not([hidden])');
+  await a.screenshot({ path: '/tmp/shots/1-home.png' });
+  await a.click('#btn-start');
+  await a.fill('#name-input', 'Ana');
+  await a.screenshot({ path: '/tmp/shots/2-name.png' });
+  await a.click('#btn-name');
+  await a.waitForSelector('#view-room:not([hidden])');
+  await a.screenshot({ path: '/tmp/shots/3-room-empty.png' });
+  await a.click('#btn-invite');
+  await sleep(300);
+  await a.screenshot({ path: '/tmp/shots/4-invite.png' });
+  await a.click('#dlg-invite [data-close]');
+  await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
+  await addSong(a, 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: 'A TIDAL song' });
+  await sleep(4000);
+  await a.screenshot({ path: '/tmp/shots/5-room-playing.png' });
+  await a.click('#btn-add');
+  await a.screenshot({ path: '/tmp/shots/6-add.png' });
+  await a.click('#dlg-add [data-close]');
+  await a.click('#queue li >> nth=1');
+  await sleep(300);
+  await a.screenshot({ path: '/tmp/shots/7-item.png' });
+  await a.click('#dlg-item [data-close]');
+  await a.evaluate(() => window.__jam.room.next());
+  await sleep(1500);
+  await a.screenshot({ path: '/tmp/shots/8-spotify-connect.png' });
+  noErrors(a);
+  await closeAll(a);
+});
+
+await browser.close();
+console.log(failures ? `\n${failures} test(s) failed` : '\nAll tests passed');
+process.exit(failures ? 1 : 0);
