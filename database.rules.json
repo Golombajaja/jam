@@ -16,9 +16,21 @@
         "queue": {
           "$item": {
             ".validate": "!newData.exists() || (newData.hasChildren(['source', 'ref', 'order']) && newData.child('source').val().matches(/^(youtube|spotify|tidal|fake)$/) && newData.child('ref').isString() && newData.child('ref').val().length <= 64)",
-            "title": { ".validate": "newData.isString() && newData.val().length <= 200" },
-            "artist": { ".validate": "newData.isString() && newData.val().length <= 200" },
-            "thumb": { ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')" }
+            "title": {
+              ".validate": "newData.isString() && newData.val().length <= 200"
+            },
+            "artist": {
+              ".validate": "newData.isString() && newData.val().length <= 200"
+            },
+            "thumb": {
+              ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')"
+            },
+            "ytMatch": {
+              ".validate": "newData.isString() && newData.val().length <= 11"
+            },
+            "durationMs": {
+              ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() < 86400000"
+            }
           }
         },
         "playback": {

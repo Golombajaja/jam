@@ -7,7 +7,7 @@ import {
 import { parseLink } from './links.js';
 import { expectedPosition } from './timeline.js';
 import { Engine } from './engine.js';
-import { lookup, search, searchAvailable } from './meta.js';
+import { lookup, search, searchAvailable, findYouTubeMatch } from './meta.js';
 import {
   spotifyConfigured, spotifyLoggedIn, startSpotifyLogin, finishSpotifyLogin, spotifyLogout,
 } from './spotifyAuth.js';
@@ -193,8 +193,13 @@ async function enterRoom(code, name) {
     youtube: new YouTubeSource({
       mount: $('yt-mount'),
       onEnded: (id) => engine?.ended(id),
-      onMeta: (id, m) => room.fillMeta(id, m),
-      onUnplayable: (id, reason) => { toast(`Skipped: ${reason}`, 4000); room.markUnplayable(id, reason); },
+      // For a Spotify song playing as its YouTube version, only the length is useful.
+      onMeta: (id, m) => room.fillMeta(id, room.itemById(id)?.source === 'spotify' ? { durationMs: m.durationMs } : m),
+      onUnplayable: (id, reason) => {
+        if (room.itemById(id)?.source === 'spotify') { room.setMatch(id, 'none'); return; }
+        toast(`Skipped: ${reason}`, 4000);
+        room.markUnplayable(id, reason);
+      },
       onStatus: (s) => engine?.sourceStatus('youtube', s),
     }),
     spotify: new SpotifySource({
@@ -206,7 +211,12 @@ async function enterRoom(code, name) {
   if (TEST) {
     sources.fake = new FakeSource({ onEnded: (id) => engine?.ended(id), onMeta: (id, m) => room.fillMeta(id, m) });
   }
-  engine = new Engine(room, sources, { onStatus: renderStatus });
+  engine = new Engine(room, sources, {
+    onStatus: renderStatus,
+    needMatch,
+    spotifyConfigured: spotifyConfigured(),
+    canMatch: !!CONFIG.youtubeApiKey,
+  });
   room.subscribe((data, key) => {
     if (key === 'queue') { renderQueue(); fillMissingMeta(); }
     if (key === 'members') renderMembers();
@@ -237,6 +247,16 @@ async function leaveRoom() {
   wakeLock = null;
   $('yt-mount').replaceChildren();
   show('home');
+}
+
+// A Spotify song reached a phone without Spotify Premium and has no YouTube version yet.
+const matching = new Set();
+async function needMatch(item) {
+  if (matching.has(item.id)) return;
+  matching.add(item.id);
+  const m = item.title ? await findYouTubeMatch(item) : 'none';
+  if (m === null) { setTimeout(() => matching.delete(item.id), 15000); return; } // retry later
+  await room?.setMatch(item.id, m);
 }
 
 // Spotify songs added by someone without Spotify have no title yet: fill them in.
@@ -391,9 +411,9 @@ function renderStatus(s) {
     link.hidden = false;
     link.href = s.link;
     link.textContent = 'Open in TIDAL';
-  } else if (s.kind === 'spotify-connect') {
+  } else if (s.kind === 'spotify-connect' || s.action === 'spotify-connect') {
     btn.hidden = !spotifyConfigured();
-    btn.textContent = 'Connect Spotify';
+    btn.textContent = s.kind === 'fallback' ? 'Use my Spotify Premium' : 'Connect Spotify';
     btn.onclick = () => startSpotifyLogin();
   } else if (s.kind === 'spotify-open') {
     link.hidden = false;
@@ -462,7 +482,14 @@ function onAddInput() {
   const v = $('add-input').value.trim();
   $('add-error').hidden = true;
   const parsed = parseLink(v);
-  $('tidal-extra').hidden = parsed.source !== 'tidal';
+  // TIDAL: name and length. Spotify without Spotify connected: name helps find the YouTube version.
+  const spotifyName = parsed.source === 'spotify' && !spotifyLoggedIn() && !!CONFIG.youtubeApiKey;
+  $('tidal-extra').hidden = parsed.source !== 'tidal' && !spotifyName;
+  $('tidal-length').hidden = parsed.source !== 'tidal';
+  $('tidal-hint').textContent = parsed.source === 'tidal'
+    ? 'Add the length shown in TIDAL and the Jam moves on to the next song by itself.'
+    : 'Optional: song and artist, if the song name doesn’t show up by itself.';
+  $('tidal-title').placeholder = parsed.source === 'tidal' ? 'Song name (optional)' : 'Song – Artist (optional)';
   clearTimeout(searchTimer);
   const s = searchAvailable();
   if (!v || parsed.source || /^https?:|^spotify:/i.test(v) || !(s.spotify || s.youtube)) {
@@ -491,6 +518,10 @@ async function runSearch(q) {
     text.append(t, s);
     li.append(text, badgeEl(r.source));
     li.addEventListener('click', async () => {
+      if (r.source === 'spotify' && CONFIG.youtubeApiKey) {
+        const m = await findYouTubeMatch(r);
+        if (m !== null) r.ytMatch = m;
+      }
       await room.addItem(r);
       toast(`Added “${r.title}”`);
       closeDialog('dlg-add');

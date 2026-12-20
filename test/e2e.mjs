@@ -2,7 +2,7 @@
 // Firebase emulator, with YouTube and Spotify replaced by mocks (test/mocks.mjs).
 import { chromium, devices } from 'playwright';
 import assert from 'node:assert/strict';
-import { TEST_CONFIG, YT_MOCK, SpotifyMock, PNG } from './mocks.mjs';
+import { testConfig, YT_MOCK, SpotifyMock, PNG, installYouTubeData } from './mocks.mjs';
 
 const BASE = 'http://127.0.0.1:8080/jam/';
 const Q = '?test=1&emu=127.0.0.1:9000';
@@ -10,14 +10,18 @@ const only = process.argv[2];
 let failures = 0;
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
 
-async function phone(name, deviceName, { spotify, ytBlock = false } = {}) {
+async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '' } = {}) {
   const context = await browser.newContext({ ...devices[deviceName], serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
-  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: TEST_CONFIG }));
+  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey) }));
+  const ytData = [];
+  await installYouTubeData(context, ytData);
   await context.route('https://www.youtube.com/iframe_api', (r) => r.fulfill({ contentType: 'text/javascript', body: YT_MOCK }));
   await context.route('https://i.ytimg.com/**', (r) => r.fulfill({ contentType: 'image/png', body: PNG }));
   const sp = spotify || new SpotifyMock();
   await sp.install(context);
   if (ytBlock) await context.addInitScript(() => { window.__ytBlockPlay = true; });
+  // a slow Android phone: ~0.9 s to start or seek, and a coarse 250 ms position clock
+  if (ytSlow) await context.addInitScript(() => { window.__ytLatency = 900; window.__ytQuantize = 0.25; });
   const page = await context.newPage();
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(String(e)));
@@ -25,7 +29,9 @@ async function phone(name, deviceName, { spotify, ytBlock = false } = {}) {
   page.on('dialog', (d) => d.accept());
   page.label = name;
   page.sp = sp;
+  sp.ctx = context;
   page.ctx = context;
+  page.ytData = ytData;
   return page;
 }
 
@@ -313,11 +319,48 @@ await test('YouTube: synced playback, title filled in, embed-blocked video skipp
     return q[1].unplayable && (await pb(b)).itemId === q[2].id;
   }, 'blocked video skipped', 15000);
   // pause stops the video on both phones
-  await waitFor(async () => (await expected(a)) > 1000, 'third video playing');
+  await waitFor(async () => (await expected(a)) > 1000, 'third video playing', 8000).catch(async (e) => {
+    console.log(JSON.stringify(await pb(a)), JSON.stringify(await a.evaluate(() => window.__jam.room.queue.map((x) => [x.ref, x.unplayable || '']))));
+    throw e;
+  });
   await a.click('#btn-play');
   await sleep(800);
   const st = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.getPlayerState())));
   assert.deepEqual(st, [2, 2], 'both paused');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('YouTube stays smooth on a slow Android phone: no repeated seeking, tight sync', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7', { ytSlow: true });
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'https://youtu.be/LONGLONGLON');
+  const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
+  await waitFor(async () => (await expected(a)) > 0, 'started');
+  // give each phone time to learn its start delay and settle
+  await sleep(9000);
+  const seeksBefore = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
+  let worst = 0;
+  for (let i = 0; i < 20; i++) {
+    await sleep(500);
+    worst = Math.max(worst, ...(await offsets([a, b], ytPos)).map(Math.abs));
+  }
+  const seeksAfter = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
+  const extraSeeks = seeksAfter.map((x, i) => x - seeksBefore[i]);
+  console.log(`   slow phone: worst offset ${worst} ms over 10 s, seeks during that time ${extraSeeks}`);
+  assert.deepEqual(extraSeeks, [0, 0], 'no seeking (= no stutter) once settled');
+  assert.ok(worst <= 300, `drift ${worst} ms`);
+  // a pause and resume lands in sync again without a seek storm
+  await a.click('#btn-play');
+  await sleep(1500);
+  await a.click('#btn-play');
+  await sleep(7000);
+  const s2 = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
+  assert.ok(s2[1] - seeksAfter[1] <= 2, `resume used ${s2[1] - seeksAfter[1]} seeks on the slow phone`);
+  const off = (await offsets([a, b], ytPos)).map(Math.abs);
+  assert.ok(Math.max(...off) <= 350, `after resume ${off}`);
   noErrors(a, b);
   await closeAll(a, b);
 });
@@ -394,13 +437,85 @@ await test('Spotify problems are explained: no device, no Premium', async () => 
   await addSong(a, 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
   await waitFor(async () => (await a.textContent('#status-text')).includes('Open the Spotify app'), 'A: open Spotify', 10000);
   assert.equal(await a.getAttribute('#status-link', 'href'), 'spotify:');
-  await waitFor(async () => (await b.textContent('#status-text')).includes('Premium'), 'B: Premium needed', 10000);
+  await waitFor(async () => (await b.textContent('#status-text')).includes('Connect Spotify (Premium)'), 'B (free account, no YouTube key): explained', 10000);
+  assert.ok(await b.evaluate(() => localStorage.getItem('jam.spotify.free') === '1'), 'free account remembered');
   // Ana opens Spotify: device appears, playback starts
   a.sp.devices = true;
   await waitFor(() => a.sp.player.playing, 'A plays after opening Spotify', 10000);
   await waitFor(async () => !(await a.isVisible('#status')), 'hint cleared');
   noErrors(a, b);
   await closeAll(a, b);
+});
+
+await test('Spotify without Premium: free and no-Spotify phones hear the YouTube version, in sync', async () => {
+  const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });                                  // Premium
+  const b = await phone('B', 'Pixel 7', { ytKey: 'test-yt-key', spotify: new SpotifyMock({ premium: false }) }); // free
+  const c = await phone('C', 'iPhone SE', { ytKey: 'test-yt-key' });                                  // no Spotify
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await joinJam(c, code, 'Cleo');
+  await a.click('#btn-spotify'); await a.waitForSelector('#view-room:not([hidden])');
+  await b.click('#btn-spotify'); await b.waitForSelector('#view-room:not([hidden])');
+  // Cleo (no Spotify) adds the Spotify link: title from oEmbed, YouTube version found at once
+  await addSong(c, 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue[0]?.ytMatch)) === 'TOPICAUDIO1', 'best match = official audio with the same length');
+  await waitFor(() => a.sp.player.playing, 'Premium phone plays in Spotify', 10000);
+  await waitFor(async () => (await c.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'no-Spotify phone plays the YouTube version', 10000);
+  await waitFor(async () => (await b.evaluate(() => window.__yt && window.__yt.videoId)) === 'TOPICAUDIO1' && (await b.evaluate(() => window.__yt.getPlayerState())) === 1, 'free phone switched to the YouTube version', 15000);
+  assert.ok((await c.textContent('#status-text')).includes('YouTube version'), 'C told why');
+  assert.ok(!b.sp.player.playing, 'free phone Spotify app not playing');
+  await sleep(6000);
+  const yt = async (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
+  const [ea, pc, eb, pb2] = [await expected(a), await yt(c), await expected(b), await yt(b)];
+  const spOff = Math.round(a.sp.pos() - ea);
+  console.log(`   Spotify (A) ${spOff} ms, YouTube version on B ${Math.round(pb2 - eb)} ms, on C ${Math.round(pc - (await expected(c)))} ms from the shared timeline`);
+  assert.ok(Math.abs(spOff) < 600 && Math.abs(pb2 - eb) < 400, 'all in sync');
+  // pause from the no-Spotify phone pauses everyone
+  await c.click('#btn-play');
+  await waitFor(async () => !a.sp.player.playing && (await b.evaluate(() => window.__yt.getPlayerState())) === 2, 'paused everywhere');
+  noErrors(a, b, c);
+  await closeAll(a, b, c);
+});
+
+await test('Screen locked: Spotify plays on through the next songs, Jam catches up without restarting', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const p of [a, b]) { await p.click('#btn-spotify'); await p.waitForSelector('#view-room:not([hidden])'); }
+  await addSong(a, 'spotify:track:SHORT1aaaaaaaaaaaaaaaa');
+  await addSong(a, 'spotify:track:SHORT2bbbbbbbbbbbbbbbb');
+  await addSong(a, 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 3, 'queue');
+  // the third song may be added after the first started: re-handover happens on the next song change
+  await waitFor(() => a.sp.player.playing && b.sp.player.playing, 'both play', 10000);
+  await sleep(1000);
+  // both phones "lock": Jam stops running (pages closed), the Spotify apps keep playing
+  const [spA, spB] = [a.sp, b.sp];
+  const queueUris = spA.player.uris;
+  console.log(`   handed to Spotify: ${queueUris.length} songs`);
+  await a.close(); await b.close();
+  await sleep(14000); // song 1 (9 s) ends, song 2 starts in the Spotify apps
+  spA.normalize(); spB.normalize();
+  assert.equal(spA.player.trackId, 'SHORT2bbbbbbbbbbbbbbbb', 'A\'s Spotify moved on by itself');
+  assert.equal(spB.player.trackId, 'SHORT2bbbbbbbbbbbbbbbb');
+  const drift = Math.abs(spA.pos() - spB.pos());
+  assert.ok(drift < 300, `still together while locked: ${drift} ms`);
+  // A unlocks: Jam catches up to song 2 at the right spot and does NOT restart Spotify
+  const playsBefore = spA.plays;
+  const a2 = await spA.ctx.newPage();
+  a2.errors = []; a2.on('pageerror', (e) => a2.errors.push(String(e))); a2.label = 'A2'; a2.ctx = spA.ctx;
+  await a2.goto(`${BASE}${Q}&r=${code}`);
+  await a2.waitForSelector('#view-room:not([hidden])');
+  const q = await a2.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  await waitFor(async () => (await pb(a2)).itemId === q[1], 'timeline caught up to song 2', 8000);
+  const off = Math.round(spA.pos() - (await expected(a2)));
+  console.log(`   after unlock: Spotify vs shared timeline ${off} ms, restarts ${spA.plays - playsBefore}`);
+  assert.ok(Math.abs(off) < 1500, `timeline matches what Spotify played: ${off}`);
+  await sleep(6000);
+  assert.equal(spA.plays - playsBefore, 0, `Spotify was adopted, not restarted: ${spA.calls.slice(-8).join(' | ')}`);
+  noErrors(a2);
+  await spA.ctx.close(); await spB.ctx.close();
 });
 
 await test('Spotify search adds songs; TIDAL songs use a countdown', async () => {

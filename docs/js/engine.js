@@ -1,15 +1,19 @@
 // Keeps this phone's player in line with the shared timeline.
 import { serverNow } from './backend.js';
 import { expectedPosition } from './timeline.js';
+import { spotifyPlayableHere } from './spotifyAuth.js';
 
 const TICK_MS = 500;
 const END_GRACE_MS = 600; // let the player report "ended" itself before forcing the next song
 
 export class Engine {
-  constructor(room, sources, { onStatus }) {
+  constructor(room, sources, { onStatus, needMatch, spotifyConfigured, canMatch }) {
     this.room = room;
     this.sources = sources;
     this.onStatus = onStatus;
+    this.needMatch = needMatch || (() => {});
+    this.spotifyConfigured = !!spotifyConfigured;
+    this.canMatch = !!canMatch; // a YouTube key exists, so Spotify songs can fall back to YouTube
     this.active = null;
     this.advancedFor = '';
     this.timer = setInterval(() => this.tick(), TICK_MS);
@@ -24,7 +28,7 @@ export class Engine {
 
   emitStatus() {
     const name = this.activeName;
-    this.onStatus(name ? this.statusBySource[name] || this.blockStatus || null : null);
+    this.onStatus(name ? this.statusBySource[name] || this.blockStatus || this.note || null : null);
   }
 
   current() {
@@ -36,14 +40,15 @@ export class Engine {
   tick() {
     const { pb, item } = this.current();
     if (!item) { this.switchTo(null); return; }
-    const src = this.sources[item.source];
+    const { name, play, can, note } = this.route(item);
+    const src = this.sources[name];
     if (!src) { this.switchTo(null); return; }
-    this.switchTo(item.source);
+    this.switchTo(name);
     const expected = expectedPosition(pb, serverNow());
-    const can = src.canPlay(item);
     this.blockStatus = can.ok ? null : can;
+    this.note = note;
     if (can.ok) {
-      Promise.resolve(src.sync(item, expected, !!pb.playing)).catch((e) => console.warn('sync failed', e));
+      Promise.resolve(src.sync(play, expected, !!pb.playing)).catch((e) => console.warn('sync failed', e));
     }
     this.emitStatus();
 
@@ -54,6 +59,52 @@ export class Engine {
       this.advancedFor = key;
       this.room.advanceFrom(item.id);
     }
+  }
+
+  // Decides how this phone plays the item. A Spotify song on a phone without
+  // Spotify Premium plays its matching YouTube version instead, on the same timeline.
+  route(item) {
+    if (item.source !== 'spotify' || spotifyPlayableHere()) {
+      const src = this.sources[item.source];
+      const play = item.source === 'spotify' ? { ...item, next: this.followingSpotify(item) } : item;
+      return { name: item.source, play, can: src ? src.canPlay(item) : { ok: false }, note: null };
+    }
+    const offer = this.spotifyConfigured ? { action: 'spotify-connect' } : {};
+    if (item.ytMatch && item.ytMatch !== 'none') {
+      return {
+        name: 'youtube',
+        play: { ...item, ref: item.ytMatch },
+        can: { ok: true },
+        note: { kind: 'fallback', text: 'Playing the YouTube version of this Spotify song (no Spotify Premium connected on this phone).', ...offer },
+      };
+    }
+    if (!this.canMatch || item.ytMatch === 'none') {
+      const text = item.ytMatch === 'none'
+        ? 'No YouTube version of this song was found. Connect Spotify Premium to hear it.'
+        : this.spotifyConfigured ? 'Connect Spotify (Premium) to hear this song.' : "This phone can't play Spotify songs.";
+      return { name: 'spotify', play: item, can: { ok: false, kind: 'spotify-connect', text, ...offer }, note: null };
+    }
+    this.needMatch(item);
+    return {
+      name: 'spotify',
+      play: item,
+      can: { ok: false, kind: 'spotify-nomatch', text: 'Looking for the YouTube version of this song…', ...offer },
+      note: null,
+    };
+  }
+
+  // The Spotify songs that directly follow this one in the queue. They are handed to
+  // the Spotify app together, so it plays on by itself even when Jam is asleep in the
+  // background (screen locked), and every phone stays on the same song.
+  followingSpotify(item) {
+    const q = this.room.queue;
+    const out = [];
+    for (let i = q.findIndex((x) => x.id === item.id) + 1; i < q.length && out.length < 24; i++) {
+      if (q[i].unplayable) continue;
+      if (q[i].source !== 'spotify') break;
+      out.push(q[i].ref);
+    }
+    return out;
   }
 
   ended(itemId) {

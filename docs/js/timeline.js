@@ -78,9 +78,20 @@ export function seek(pb, positionMs, serverNow, by) {
 }
 
 // Advance past `fromItemId`. Guarded: does nothing if another phone already advanced.
+export const LATE_MS = 2000;
+
 export function advance(pb, queue, fromItemId, serverNow, by) {
   if (!pb || pb.itemId !== fromItemId) return null;
   const nxt = nextItem(queue, fromItemId);
+  const cur = queue.find((q) => q.id === fromItemId);
+  if (nxt && pb.playing && cur?.durationMs) {
+    // Nobody had the Jam open when the song ended (e.g. all screens locked while the
+    // Spotify apps played on): the next song began when this one ended, not now.
+    const endAt = pb.at + (cur.durationMs - (pb.positionMs || 0));
+    if (serverNow - endAt > LATE_MS) {
+      return { itemId: nxt.id, playing: true, positionMs: 0, at: endAt, rev: (pb.rev || 0) + 1, ended: false, by };
+    }
+  }
   if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by, leadFor(nxt));
   return { ...pb, playing: false, positionMs: 0, at: serverNow, ended: true, rev: (pb.rev || 0) + 1, by };
 }

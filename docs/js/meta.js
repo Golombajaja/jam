@@ -30,6 +30,43 @@ async function youtubeMeta(id) {
   }
 }
 
+// Finds the YouTube version of a Spotify song for phones without Spotify Premium.
+// Prefers official audio uploads whose length matches the Spotify song, so the shared
+// timeline (which follows the Spotify length) fits the YouTube version too.
+// Returns a video id, 'none' if nothing suitable was found, or null if the lookup failed.
+export async function findYouTubeMatch({ title, artist, durationMs }) {
+  if (!CONFIG.youtubeApiKey || !title) return null;
+  try {
+    const q = [artist, title].filter(Boolean).join(' - ') + (durationMs ? ' audio' : '');
+    const r = await fetch(`${YT_API}/search?${new URLSearchParams({ part: 'snippet', type: 'video', videoEmbeddable: 'true', maxResults: '8', q, key: CONFIG.youtubeApiKey })}`);
+    if (!r.ok) return null;
+    const items = (await r.json()).items || [];
+    if (!items.length) return 'none';
+    const ids = items.map((it) => it.id.videoId);
+    const v = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'contentDetails,status', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
+    if (!v.ok) return ids[0];
+    const details = Object.fromEntries(((await v.json()).items || []).map((x) => [x.id, x]));
+    const scored = items
+      .map((it, rank) => {
+        const d = details[it.id.videoId];
+        if (!d || d.status?.embeddable === false) return null;
+        const len = parseIsoDuration(d.contentDetails.duration);
+        const t = `${it.snippet.title} ${it.snippet.channelTitle}`.toLowerCase();
+        let score = rank * 2;                                  // YouTube's own ranking matters
+        if (durationMs && len) score += Math.abs(len - durationMs) / 1000; // 1 point per second off
+        if (/ - topic$/i.test(it.snippet.channelTitle) || /official audio|\baudio\b/.test(t)) score -= 4;
+        if (/live|cover|karaoke|remix|sped up|slowed|nightcore|reaction|8d/.test(t) && !/live|cover|karaoke|remix|sped|slowed|nightcore|8d/.test(title.toLowerCase())) score += 20;
+        return { id: it.id.videoId, score, off: durationMs && len ? Math.abs(len - durationMs) : 0 };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.score - b.score);
+    const best = scored.find((x) => x.off <= 15000) || null; // more than 15 s off would end or cut badly
+    return best ? best.id : 'none';
+  } catch {
+    return null;
+  }
+}
+
 async function spotifyMeta(id) {
   const base = { source: 'spotify', ref: id };
   if (spotifyLoggedIn()) {
@@ -50,6 +87,11 @@ export async function lookup({ source, ref }, extra = {}) {
   if (source === 'youtube') meta = await youtubeMeta(ref);
   else if (source === 'spotify') meta = await spotifyMeta(ref);
   else meta = { source, ref };
+  if (source === 'spotify' && !meta.title && extra.title) meta.title = extra.title.slice(0, 200);
+  if (source === 'spotify' && CONFIG.youtubeApiKey && meta.title) {
+    const m = await findYouTubeMatch(meta);
+    if (m !== null) meta.ytMatch = m;
+  }
   if (source === 'tidal' && extra.title) meta.title = extra.title.slice(0, 200);
   if (source === 'tidal' && extra.durationMs) meta.durationMs = extra.durationMs;
   return meta;

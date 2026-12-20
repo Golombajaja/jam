@@ -207,6 +207,11 @@ export class Room {
     await this.advanceFrom(itemId);
   }
 
+  setMatch(itemId, ytMatch) {
+    if (!this.itemById(itemId)) return Promise.resolve();
+    return update(this.r(`queue/${itemId}`), { ytMatch });
+  }
+
   // Fill in title/artist/duration that the phone adding the song couldn't look up.
   async fillMeta(itemId, meta) {
     const item = this.itemById(itemId);

@@ -3,24 +3,50 @@
 // to exercise the app's real player code.
 import crypto from 'node:crypto';
 
-export const TEST_CONFIG = `export const CONFIG = {
+export const testConfig = (youtubeApiKey = '') => `export const CONFIG = {
   firebase: null,
   spotifyClientId: 'test-client-id',
-  youtubeApiKey: '',
+  youtubeApiKey: ${JSON.stringify(youtubeApiKey)},
 };`;
+export const TEST_CONFIG = testConfig('');
+
+// YouTube Data API v3 stand-in: search results with lengths, so matching can be checked.
+export async function installYouTubeData(context, calls = []) {
+  const VIDEOS = {
+    LIVEVERSION: { title: 'Never Gonna Give You Up (Live)', channel: 'Fan', len: 'PT4M1S' },
+    OFFICIALVID: { title: 'Never Gonna Give You Up (Official Video)', channel: 'Rick Astley', len: 'PT3M33S' },
+    TOPICAUDIO1: { title: 'Never Gonna Give You Up', channel: 'Rick Astley - Topic', len: 'PT30S' },
+  };
+  await context.route('https://www.googleapis.com/youtube/v3/**', (route) => {
+    const u = new URL(route.request().url());
+    calls.push(u.pathname.split('/').pop() + ':' + (u.searchParams.get('q') || u.searchParams.get('id')));
+    const cors = { 'Access-Control-Allow-Origin': '*' };
+    if (u.searchParams.get('key') !== 'test-yt-key') return route.fulfill({ status: 403, headers: cors, body: '{}' });
+    if (u.pathname.endsWith('/search')) {
+      const q = u.searchParams.get('q') || '';
+      const ids = /nothing/i.test(q) ? [] : Object.keys(VIDEOS);
+      return route.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify({ items: ids.map((id) => ({ id: { videoId: id }, snippet: { title: VIDEOS[id].title, channelTitle: VIDEOS[id].channel } })) }) });
+    }
+    if (u.pathname.endsWith('/videos')) {
+      const ids = (u.searchParams.get('id') || '').split(',');
+      return route.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify({ items: ids.filter((id) => VIDEOS[id]).map((id) => ({ id, contentDetails: { duration: VIDEOS[id].len }, status: { embeddable: true }, snippet: { title: VIDEOS[id].title, channelTitle: VIDEOS[id].channel } })) }) });
+    }
+    return route.fulfill({ status: 404, headers: cors, body: '{}' });
+  });
+}
 
 // ---------------------------------------------------------------- YouTube IFrame API
 // Durations by video id; "blockplay" simulates a phone that requires a tap before
 // sound starts (iPhone autoplay rules); NOEMBEDxxxx returns error 150.
 export const YT_MOCK = `
 (() => {
-  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 9 };
+  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 9, LONGLONGLON: 120 };
   const S = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
   class Player {
     constructor(el, opts) {
       window.__yt = this;
       this.opts = opts; this.ev = opts.events || {};
-      this.state = S.UNSTARTED; this.base = 0; this.since = 0; this.videoId = opts.videoId;
+      this.state = S.UNSTARTED; this.base = 0; this.since = 0; this.videoId = opts.videoId; this.rate = 1; this.stalls = 0;
       this.blocked = !!window.__ytBlockPlay; this.calls = [];
       const frame = document.createElement('div');
       frame.id = 'yt-fake'; frame.style.cssText = 'position:absolute;inset:0;background:#123;color:#fff';
@@ -31,11 +57,14 @@ export const YT_MOCK = `
       setInterval(() => this._checkEnd(), 100);
     }
     _set(state) { if (this.state !== state) { this.state = state; this.ev.onStateChange && this.ev.onStateChange({ data: state, target: this }); } }
-    _now() { return this.state === S.PLAYING ? this.base + (performance.now() - this.since) / 1000 : this.base; }
+    _now() { return this.state === S.PLAYING ? this.base + ((performance.now() - this.since) / 1000) * (this.rate || 1) : this.base; }
+    setPlaybackRate(r) { this.base = this._now(); this.since = performance.now(); this.rate = r; this.calls.push('rate:' + r); }
+    getPlaybackRate() { return this.rate || 1; }
+    getAvailablePlaybackRates() { return window.__ytRates || [0.25, 0.5, 0.75, 0.9, 0.95, 1, 1.05, 1.1, 1.25, 1.5, 2]; }
     _dur() { return DUR[this.videoId] || 20; }
     _checkEnd() { if (this.state === S.PLAYING && this._now() >= this._dur()) { this.base = this._dur(); this._set(S.ENDED); } }
     _cue(id, start) {
-      if (String(id).startsWith('NOEMBED')) { this.videoId = id; setTimeout(() => this.ev.onError && this.ev.onError({ data: 150 }), 30); return; }
+      if (String(id).startsWith('NOEMBED')) { this.videoId = id; setTimeout(() => this.videoId === id && this.ev.onError && this.ev.onError({ data: 150 }), 30); return; }
       this.videoId = id; this.base = start || 0; this._set(S.CUED);
     }
     _play() {
@@ -43,23 +72,27 @@ export const YT_MOCK = `
       if (this.state === S.PLAYING || this.state === S.BUFFERING) return;
       const pos = this.base; this._set(S.BUFFERING);
       clearTimeout(this._t);
-      this._t = setTimeout(() => { this.base = pos; this.since = performance.now(); this._set(S.PLAYING); }, 120);
+      // start delay: like a slow phone, it varies from start to start
+      const lat = (window.__ytLatency || 120) * (0.8 + Math.random() * 0.4);
+      this._t = setTimeout(() => { this.base = pos; this.since = performance.now(); this._set(S.PLAYING); }, lat);
     }
     cueVideoById(o) { this.calls.push('cue'); this._cue(o.videoId, o.startSeconds); }
+    loadVideoById(o) { this.calls.push('load'); clearTimeout(this._t); this._cue(o.videoId, o.startSeconds); if (!String(o.videoId).startsWith('NOEMBED')) { this.state = S.PAUSED; this._play(); } }
     playVideo() { this.calls.push('play'); this._play(); }
     pauseVideo() { this.calls.push('pause'); clearTimeout(this._t); if (this.state === S.PLAYING || this.state === S.BUFFERING) { this.base = this._now(); this._set(S.PAUSED); } }
     seekTo(sec) {
       this.calls.push('seek');
       const wasPlaying = this.state === S.PLAYING || this.state === S.BUFFERING;
       this.base = sec; this.since = performance.now();
-      // like YouTube: seeking a cued/unstarted video starts it
+      this.seeks = (this.seeks || 0) + 1;
+      // like YouTube: seeking a cued/unstarted video starts it; seeking while playing rebuffers
       if (!wasPlaying && this.state !== S.PAUSED) this._play();
-      else if (wasPlaying && this.state === S.PLAYING) { this.since = performance.now(); }
+      else if (wasPlaying) { this.state = S.PAUSED; this._play(); }
     }
-    getCurrentTime() { return this._now(); }
+    getCurrentTime() { const q = window.__ytQuantize; const t = this._now(); return q ? Math.floor(t / q) * q : t; }
     getDuration() { return this.state === S.CUED || this.state === S.UNSTARTED ? 0 : this._dur(); }
     getPlayerState() { return this.state; }
-    getVideoData() { return { title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
+    getVideoData() { return { video_id: this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
   }
   window.YT = { Player, PlayerState: S };
   setTimeout(() => window.onYouTubeIframeAPIReady && window.onYouTubeIframeAPIReady(), 10);
@@ -79,7 +112,25 @@ export class SpotifyMock {
     this.issued = new Set();
   }
 
+  static dur(id) { return id && id.startsWith('SHORT') ? 9000 : 30000; }
+
+  // Like the real app: after a song ends it plays the next one it was given, then stops.
+  normalize() {
+    const p = this.player;
+    if (!p.playing || !p.trackId) return;
+    let pos = p.base + (Date.now() - p.since);
+    while (pos >= SpotifyMock.dur(p.trackId)) {
+      pos -= SpotifyMock.dur(p.trackId);
+      const list = p.uris || [p.trackId];
+      const i = list.indexOf(p.trackId);
+      if (i < 0 || i + 1 >= list.length) { this.player = { ...p, playing: false, base: SpotifyMock.dur(p.trackId), since: Date.now() }; return; }
+      p.trackId = list[i + 1];
+      p.base = pos; p.since = Date.now(); pos = p.base;
+    }
+  }
+
   pos() {
+    this.normalize();
     const p = this.player;
     return p.playing ? p.base + (Date.now() - p.since) : p.base;
   }
@@ -144,7 +195,7 @@ export class SpotifyMock {
     const p = url.pathname.replace('/v1', '');
     const m = req.method();
     this.calls.push(`${m} ${p}${url.search}`);
-    const track = (id) => ({ id, name: `Track ${id.slice(0, 4)}`, duration_ms: id.startsWith('SHORT') ? 9000 : 30000, artists: [{ name: 'Artist' }], album: { images: [{ url: 'https://i.scdn.co/image/big' }, { url: 'https://i.scdn.co/image/small' }] } });
+    const track = (id) => ({ id, name: `Track ${id.slice(0, 4)}`, duration_ms: SpotifyMock.dur(id), artists: [{ name: 'Artist' }], album: { images: [{ url: 'https://i.scdn.co/image/big' }, { url: 'https://i.scdn.co/image/small' }] } });
     if (p.startsWith('/tracks/')) return json(200, track(p.split('/')[2]));
     if (p === '/search') return json(200, { tracks: { items: [track('SEARCH0000000000000000'), track('SEARCH1111111111111111')] } });
     if (p === '/me/player/devices') return json(200, { devices: this.devices ? [{ id: 'dev1', is_active: false, is_restricted: false, type: 'Smartphone', name: 'Phone' }] : [] });
@@ -154,16 +205,19 @@ export class SpotifyMock {
       if (!this.activeDevice && !url.searchParams.get('device_id')) return json(404, { error: { status: 404, message: 'No active device found', reason: 'NO_ACTIVE_DEVICE' } });
       this.activeDevice = true;
       const b = JSON.parse(req.postData() || '{}');
-      const id = b.uris ? b.uris[0].split(':')[2] : this.player.trackId;
+      const uris = b.uris ? b.uris.map((x) => x.split(':')[2]) : this.player.uris;
+      const id = b.uris ? uris[0] : this.player.trackId;
       const pos = b.position_ms ?? (b.uris ? 0 : this.pos());
+      this.plays = (this.plays || 0) + 1;
       // the phone's Spotify app starts a moment after the command
-      this.player = { trackId: id, playing: true, base: pos - this.latencyMs, since: Date.now() };
+      this.player = { trackId: id, uris, playing: true, base: pos - this.latencyMs, since: Date.now() };
       this.lastPlay = { id, pos, at: Date.now() };
       return json(204);
     }
     if (p === '/me/player/pause') { this.player = { ...this.player, base: this.pos(), playing: false }; return json(204); }
-    if (p === '/me/player/seek') { this.player = { ...this.player, base: Number(url.searchParams.get('position_ms')), since: Date.now() }; return json(204); }
+    if (p === '/me/player/seek') { this.normalize(); this.player = { ...this.player, base: Number(url.searchParams.get('position_ms')), since: Date.now() }; return json(204); }
     if (p === '/me/player') {
+      this.normalize();
       if (!this.player.trackId) return json(204);
       return json(200, { is_playing: this.player.playing, progress_ms: Math.round(this.pos()), timestamp: Date.now(), item: track(this.player.trackId) });
     }

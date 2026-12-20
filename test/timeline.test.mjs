@@ -43,3 +43,18 @@ console.log('timeline: all passed');
   assert.equal(a.itemId, 't'); assert.equal(a.at, 100000 + T.TIDAL_LEAD_MS, 'TIDAL gets a longer lead');
   console.log('timeline lead: passed');
 }
+{
+  // catch-up: three 10 s songs; everyone was away for 25 s after song 1 started
+  const q3 = T.sortedQueue({ a: { order: 1, durationMs: 10000 }, b: { order: 2, durationMs: 10000 }, c: { order: 3, durationMs: 10000 } });
+  let p = T.startItem('a', 0); // at 1500
+  const now = 1500 + 25000;
+  p = T.advance(p, q3, 'a', now);
+  assert.equal(p.itemId, 'b'); assert.equal(p.at, 11500, 'b began when a ended');
+  p = T.advance(p, q3, 'b', now);
+  assert.equal(p.itemId, 'c'); assert.equal(p.at, 21500);
+  assert.equal(T.expectedPosition(p, now), 5000, 'c is 5 s in, like the Spotify apps');
+  // on-time advance still uses the start lead
+  const onTime = T.advance(T.startItem('a', 0), q3, 'a', 11500 + 500);
+  assert.equal(onTime.at, 12000 + T.START_LEAD_MS);
+  console.log('timeline catch-up: passed');
+}

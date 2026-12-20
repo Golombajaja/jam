@@ -69,6 +69,7 @@ export async function finishSpotifyLogin() {
     body,
   });
   if (!res.ok) return 'token-failed';
+  localStorage.removeItem(FREE);
   saveTokens(await res.json());
   return true;
 }
@@ -92,6 +93,22 @@ export function spotifyLoggedIn() {
 
 export function spotifyLogout() {
   localStorage.removeItem(KEY);
+  localStorage.removeItem(FREE);
+}
+
+// Spotify only lets apps control playback for Premium accounts. A free account
+// is remembered so that phone plays Spotify songs through YouTube instead.
+const FREE = 'jam.spotify.free';
+export function markSpotifyFree() {
+  localStorage.setItem(FREE, '1');
+}
+
+export function spotifyIsFree() {
+  return localStorage.getItem(FREE) === '1';
+}
+
+export function spotifyPlayableHere() {
+  return spotifyLoggedIn() && !spotifyIsFree();
 }
 
 let refreshing = null;

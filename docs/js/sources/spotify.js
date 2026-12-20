@@ -1,6 +1,6 @@
 // Spotify: tells each person's own Spotify app (via Spotify Connect) what to play
 // and from where, then checks every few seconds and corrects drift.
-import { getAccessToken, spotifyLoggedIn } from '../spotifyAuth.js';
+import { getAccessToken, spotifyLoggedIn, markSpotifyFree } from '../spotifyAuth.js';
 
 export const SPOTIFY_API = 'https://api.spotify.com/v1';
 const POLL_MS = 4000;
@@ -110,7 +110,25 @@ export class SpotifySource {
       return;
     }
     if (expectedMsAtCall < -START_EARLY_MS) return; // countdown: wait for the shared start
+    // This song is already over on the shared timeline (Jam was asleep): the timeline moves
+    // on in a moment, so don't start an ended song.
+    if (item.durationMs && expectedMsAtCall >= item.durationMs - 300) return;
 
+    if (changed || !this.weArePlaying) {
+      // The Spotify app may already be playing this song at the right spot: it moved on by
+      // itself (songs are handed over in a row), or Jam was reopened after the screen was
+      // locked. Adopt it instead of restarting it, which would stutter.
+      const sent = performance.now();
+      const st = await spotifyFetch('/me/player');
+      const rtt = performance.now() - sent;
+      if (st?.item?.id === item.ref && st.is_playing && Math.abs(st.progress_ms + rtt / 2 - expectedNow()) < 2500) {
+        this.weArePlaying = true;
+        this.lastPoll = Date.now();
+        this.lastCommand = Date.now() - COMMAND_COOLDOWN_MS + 1500;
+        this.setStatus(null);
+        return;
+      }
+    }
     if (changed || !this.weArePlaying) {
       await this.start(item, Math.max(0, expectedNow() + START_EARLY_MS));
       return;
@@ -121,6 +139,9 @@ export class SpotifySource {
     const st = await spotifyFetch('/me/player');
     const rtt = performance.now() - sent;
     if (!st || !st.item) { this.weArePlaying = false; return; }
+    if (st.is_playing && item.next?.[0] === st.item.id && item.durationMs && expectedNow() > item.durationMs - 5000) {
+      return; // Spotify already went on to the next song; the shared timeline follows in a moment
+    }
     if (st.item.id !== item.ref || !st.is_playing) {
       // Someone changed the song in their Spotify app, or it stopped: bring it back.
       await this.start(item, Math.max(0, expectedNow() + START_EARLY_MS));
@@ -135,7 +156,8 @@ export class SpotifySource {
   }
 
   async start(item, positionMs) {
-    const body = JSON.stringify({ uris: [`spotify:track:${item.ref}`], position_ms: Math.round(positionMs) });
+    const uris = [item.ref, ...(item.next || [])].map((r) => `spotify:track:${r}`);
+    const body = JSON.stringify({ uris, position_ms: Math.round(positionMs) });
     try {
       await spotifyFetch(`/me/player/play${this.deviceId ? `?device_id=${this.deviceId}` : ''}`, { method: 'PUT', body });
     } catch (e) {
@@ -161,7 +183,12 @@ export class SpotifySource {
   handleError(e) {
     if (!(e instanceof SpotifyError)) { this.setStatus({ kind: 'spotify-error', text: 'Spotify is not responding. Retrying…' }); return; }
     if (e.status === 401) this.setStatus({ kind: 'spotify-connect', text: 'Connect Spotify again to hear this song.' });
-    else if (e.status === 403 && e.reason === 'PREMIUM_REQUIRED') this.setStatus({ kind: 'spotify-premium', text: 'Spotify Premium is needed to play songs in sync.' });
+    else if (e.status === 403 && e.reason === 'PREMIUM_REQUIRED') {
+      // From now on this phone plays Spotify songs through their YouTube version.
+      markSpotifyFree();
+      this.weArePlaying = false;
+      this.setStatus(null);
+    }
     else if (e.status === 403) this.setStatus({ kind: 'spotify-forbidden', text: 'Spotify refused. Ask the Jam owner to add your Spotify email to the app.' });
     else if (e.status === 404) this.setStatus({ kind: 'spotify-open', text: 'Open the Spotify app once, then come back here.' });
     else if (e.status === 429) { /* wait for Retry-After */ }
