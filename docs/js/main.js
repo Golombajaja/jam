@@ -566,6 +566,20 @@ async function addFromText(text, extra) {
   if (TEST && /^fake:\d+$/.test(text.trim())) parsed = { source: 'fake', ref: text.trim() };
   if (parsed.error) { toast(parsed.error, 4000); return false; }
   const meta = await lookup(parsed, extra);
+  if (meta.source === 'spotify' && !meta.title && CONFIG.youtubeApiKey && !spotifyLoggedIn()) {
+    // Without a name the YouTube version can't be found: ask for it instead of adding a silent song.
+    const msg = 'Spotify didn’t share this song’s name. Type the song and artist, then tap Add.';
+    if ($('dlg-add').open) {
+      $('tidal-extra').hidden = false;
+      $('tidal-length').hidden = true;
+      $('add-error').textContent = msg;
+      $('add-error').hidden = false;
+      $('tidal-title').focus();
+    } else {
+      toast(msg, 5000);
+    }
+    return false;
+  }
   await room.addItem(meta);
   toast(`Added ${meta.title ? `“${meta.title}”` : `a ${SOURCE_NAME[meta.source]} song`}`);
   return true;

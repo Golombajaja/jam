@@ -477,6 +477,28 @@ await test('Spotify without Premium: free and no-Spotify phones hear the YouTube
   await closeAll(a, b, c);
 });
 
+await test('No Spotify set up at all: Spotify links play as YouTube versions; asks for the name if needed', async () => {
+  const sp = new SpotifyMock(); sp.noOembed = true;
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key', spotify: sp });
+  await a.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const CONFIG = { firebase: null, spotifyClientId: '', youtubeApiKey: 'test-yt-key' };" }));
+  await startJam(a, 'Ana');
+  assert.ok(!(await a.isVisible('#btn-spotify')), 'no Connect Spotify button without a Client ID');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => (await a.textContent('#add-error')).includes('Type the song and artist'), 'asks for the name');
+  await a.fill('#tidal-title', 'Never Gonna Give You Up - Rick Astley');
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => !(await a.evaluate(() => document.getElementById('dlg-add').open)), 'added');
+  const it = await a.evaluate(() => window.__jam.room.queue[0]);
+  assert.equal(it.title, 'Never Gonna Give You Up - Rick Astley');
+  assert.ok(it.ytMatch && it.ytMatch !== 'none', `matched ${it.ytMatch}`);
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'plays the YouTube version', 10000);
+  assert.ok(!(await a.isVisible('#status-btn')), 'no Spotify button offered');
+  noErrors(a);
+  await closeAll(a);
+});
+
 await test('Screen locked: Spotify plays on through the next songs, Jam catches up without restarting', async () => {
   const a = await phone('A', 'iPhone 15');
   const b = await phone('B', 'Pixel 7');

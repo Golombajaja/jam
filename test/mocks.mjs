@@ -138,7 +138,7 @@ export class SpotifyMock {
   async install(context) {
     await context.route('https://accounts.spotify.com/**', (route) => this.accounts(route));
     await context.route('https://api.spotify.com/**', (route) => this.api(route));
-    await context.route('https://open.spotify.com/oembed**', (route) => route.fulfill({
+    await context.route('https://open.spotify.com/oembed**', (route) => this.noOembed ? route.abort() : route.fulfill({
       status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
       body: JSON.stringify({ title: 'Oembed Song', thumbnail_url: 'https://i.scdn.co/image/test' }),
     }));

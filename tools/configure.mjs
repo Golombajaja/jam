@@ -8,7 +8,7 @@ if (args.firebase) {
   // accept the snippet exactly as the Firebase console shows it (JS object literal)
   const src = args.firebase.replace(/^[^{]*/, '').replace(/[^}]*$/, '');
   const obj = {};
-  for (const m of src.matchAll(/(\w+)\s*:\s*["']([^"']*)["']/g)) obj[m[1]] = m[2];
+  for (const m of src.matchAll(/["']?(\w+)["']?\s*:\s*["']([^"']*)["']/g)) obj[m[1]] = m[2];
   for (const k of ['apiKey', 'authDomain', 'databaseURL', 'projectId', 'appId']) {
     if (!obj[k]) throw new Error(`firebaseConfig is missing ${k}${k === 'databaseURL' ? ' (create the Realtime Database first, then copy the config again)' : ''}`);
   }

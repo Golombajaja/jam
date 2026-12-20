@@ -14,5 +14,5 @@ export const CONFIG = {
   // Spotify app Client ID (developer.spotify.com/dashboard).
   spotifyClientId: "",
   // Optional: YouTube Data API v3 key, enables in-app YouTube search.
-  youtubeApiKey: "",
+  youtubeApiKey: "AIzaSyBScctsr-lHG-z9e-2fHnqxG-XU6ez23-c",
 };
