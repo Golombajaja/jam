@@ -102,10 +102,11 @@ export const YT_MOCK = `
 // ---------------------------------------------------------------- Spotify
 // One instance per phone: its own account, token, devices and Spotify app timeline.
 export class SpotifyMock {
-  constructor({ premium = true, devices = true, latencyMs = 80 } = {}) {
+  constructor({ premium = true, devices = true, latencyMs = 80, startDelayMs } = {}) {
     this.premium = premium;
     this.devices = devices;
     this.latencyMs = latencyMs;
+    this.startDelayMs = startDelayMs ?? latencyMs; // how late the app starts sound after a play command
     this.calls = [];
     this.challenge = null;
     this.player = { trackId: null, playing: false, base: 0, since: 0 };
@@ -210,7 +211,7 @@ export class SpotifyMock {
       const pos = b.position_ms ?? (b.uris ? 0 : this.pos());
       this.plays = (this.plays || 0) + 1;
       // the phone's Spotify app starts a moment after the command
-      this.player = { trackId: id, uris, playing: true, base: pos - this.latencyMs, since: Date.now() };
+      this.player = { trackId: id, uris, playing: true, base: pos - this.startDelayMs, since: Date.now() };
       this.lastPlay = { id, pos, at: Date.now() };
       return json(204);
     }

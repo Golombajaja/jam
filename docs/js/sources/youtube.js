@@ -5,6 +5,7 @@
 //  - Judge drift from the median of several samples, not one noisy reading.
 //  - The playback speed is never changed. Songs are started precisely, and everything
 //    someone does (play, pause, seek, skip) is applied on every phone right away.
+//    When a new song starts, every phone is lined up exactly once, in its first seconds.
 //    Otherwise a song plays untouched, unless phones end up 30 s or more apart.
 //  - Each phone learns how long it takes to start after play/seek, and sends the
 //    command that much early, so it lands on time instead of needing another fix.
@@ -12,7 +13,7 @@
 // One player instance is kept for the whole session: on iPhone, once a person
 // has tapped the video, later songs can start without another tap.
 
-const START_FIX_MS = 200;     // after waiting for a tap, a start this far off is lined up once
+const START_FIX_MS = 200;     // when a new song starts (or after a tap), a phone this far off is lined up once
 // During a song, phones are only pulled back together when they are this far apart.
 // Anything less is left alone, so playback is never interrupted.
 const STEADY_SEEK_MS = 30000;
@@ -59,6 +60,7 @@ export class YouTubeSource {
     this.measureLead = false;
     this.corrections = 0;
     this.wasBlocked = false;
+    this.songStart = true; // the next measurement is this song's start check
     this.pendingLoad = false;
   }
 
@@ -268,7 +270,9 @@ export class YouTubeSource {
         this.lead = Math.min(MAX_LEAD_MS, Math.max(0, this.lead - d0 * (learned ? 0.5 : 1)));
         localStorage.setItem('jam.yt.lead', String(Math.round(this.lead)));
       }
-      if (afterTap && Math.abs(d0) > START_FIX_MS) {
+      const songStart = this.songStart;
+      this.songStart = false;
+      if ((afterTap || songStart) && Math.abs(d0) > START_FIX_MS) {
         this.seek(expectedMs, now);
       }
       this.samples = [];

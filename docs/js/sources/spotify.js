@@ -6,6 +6,8 @@ export const SPOTIFY_API = 'https://api.spotify.com/v1';
 const POLL_MS = 4000;
 // Phones are only pulled back together when 30 s or more apart; anything less is left alone.
 const DRIFT_MS = 30000;
+const START_FIX_MS = 400;  // when a new song starts, a phone this far off is lined up once
+const START_CHECK_MS = 2500; // ...checked this long after the song started
 const COMMAND_COOLDOWN_MS = 5000;
 const START_EARLY_MS = 250; // Spotify needs a moment to start; send the command slightly early
 
@@ -127,8 +129,15 @@ export class SpotifySource {
         this.weArePlaying = true;
         this.lastRev = rev;
         this.lastPoll = Date.now();
-        this.lastCommand = Date.now() - COMMAND_COOLDOWN_MS + 1500;
         this.setStatus(null);
+        if (changed && Math.abs(st.progress_ms + rtt / 2 - expectedNow()) > START_FIX_MS) {
+          // a new song that Spotify started by itself: line it up once
+          await spotifyFetch(`/me/player/seek?position_ms=${Math.round(Math.max(0, expectedNow() + START_EARLY_MS))}`, { method: 'PUT' });
+          this.startCheck = true;
+        } else {
+          this.startCheck = false;
+        }
+        this.lastCommand = Date.now();
         return;
       }
     }
@@ -144,7 +153,8 @@ export class SpotifySource {
       this.lastCommand = Date.now();
       return;
     }
-    if (Date.now() - this.lastPoll < POLL_MS || Date.now() - this.lastCommand < COMMAND_COOLDOWN_MS) return;
+    const wait = this.startCheck ? START_CHECK_MS : COMMAND_COOLDOWN_MS;
+    if ((!this.startCheck && Date.now() - this.lastPoll < POLL_MS) || Date.now() - this.lastCommand < wait) return;
     this.lastPoll = Date.now();
     const sent = performance.now();
     const st = await spotifyFetch('/me/player');
@@ -160,7 +170,10 @@ export class SpotifySource {
     }
     if (!item.durationMs && st.item.duration_ms) this.cb.onMeta(item.id, trackToMeta(st.item));
     const actual = st.progress_ms + rtt / 2;
-    if (Math.abs(actual - expectedNow()) > DRIFT_MS) {
+    // At a new song's start, line up anything noticeable; later, only 30 s or more.
+    const limit = this.startCheck ? START_FIX_MS : DRIFT_MS;
+    this.startCheck = false;
+    if (Math.abs(actual - expectedNow()) > limit) {
       await spotifyFetch(`/me/player/seek?position_ms=${Math.round(expectedNow() + START_EARLY_MS)}`, { method: 'PUT' });
       this.lastCommand = Date.now();
     }
@@ -185,6 +198,7 @@ export class SpotifySource {
       this.deviceId = pick.id;
       await spotifyFetch(`/me/player/play?device_id=${pick.id}`, { method: 'PUT', body });
     }
+    this.startCheck = true;
     this.weArePlaying = true;
     this.lastCommand = Date.now();
     this.lastPoll = Date.now();

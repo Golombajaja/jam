@@ -336,12 +336,16 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   const b = await phone('B', 'Pixel 7', { ytSlow: true });
   const code = await startJam(a, 'Ana');
   await joinJam(b, code, 'Ben');
-  // First song: each phone learns its own start delay (no corrections below 30 s, so a
-  // brand-new phone's very first start may be a little off).
+  // First song: each phone learns its own start delay.
   await addSong(a, 'https://youtu.be/aaaaaaaaaaa');
   await addSong(a, 'https://youtu.be/LONGLONGLON');
   const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
   const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  // each new song lines every phone up once, in its first seconds
+  await waitFor(async () => (await expected(a)) > 5000, 'first song 5 s in', 15000);
+  const first = (await offsets([a, b], ytPos)).map(Math.abs);
+  console.log(`   first song after its start check: ${first} ms`);
+  assert.ok(Math.max(...first) <= 300, `first song lined up at its start: ${first}`);
   await waitFor(async () => (await pb(a)).itemId === q[1] && (await expected(a)) > 0, 'second song started', 25000);
   await sleep(4000);
   const seeksBefore = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
@@ -423,10 +427,12 @@ await test('Spotify: sign-in (PKCE), plays in each phone\'s Spotify app, pause, 
   const both = Math.abs(a.sp.pos() - b.sp.pos());
   console.log(`   Spotify A vs B ${Math.round(both)} ms`);
   assert.ok(both < 800, `A vs B ${both}`);
-  // Ben's Spotify drifts 5 s: left alone (only 30 s or more is pulled back)
+  // Ben's Spotify drifts 5 s mid-song: left alone (only 30 s or more is pulled back)
+  await sleep(4000); // past the song-start line-up
+  const seeks0 = b.sp.calls.filter((c) => c.startsWith('PUT /me/player/seek')).length;
   b.sp.player.base -= 5000;
   await sleep(9000);
-  assert.ok(!b.sp.calls.some((c) => c.startsWith('PUT /me/player/seek')), 'no seek below 30 s');
+  assert.equal(b.sp.calls.filter((c) => c.startsWith('PUT /me/player/seek')).length, seeks0, 'no seek below 30 s');
   assert.ok(Math.abs(b.sp.pos() - a.sp.pos() + 5000) < 400, 'still 5 s apart, untouched');
   // 35 s apart: pulled back together
   b.sp.player.base -= 30000;
@@ -445,6 +451,26 @@ await test('Spotify: sign-in (PKCE), plays in each phone\'s Spotify app, pause, 
   await b.click('#btn-next');
   await waitFor(() => !a.sp.player.playing && !b.sp.player.playing, 'Spotify paused for YouTube');
   await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'video plays');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Spotify: a phone that starts a song late is lined up once at the song start', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7', { spotify: new SpotifyMock({ startDelayMs: 1200 }) }); // slow phone: its Spotify starts 1.2 s late
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const p of [a, b]) { await p.click('#btn-spotify'); await p.waitForSelector('#view-room:not([hidden])'); }
+  await addSong(a, 'spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+  await waitFor(() => a.sp.player.playing && b.sp.player.playing, 'both play', 10000);
+  await sleep(1000);
+  const early = Math.round(a.sp.pos() - b.sp.pos());
+  await waitFor(() => Math.abs(a.sp.pos() - b.sp.pos()) < 500, 'lined up at the song start', 9000);
+  const seeksAtStart = b.sp.calls.filter((c) => c.startsWith('PUT /me/player/seek')).length;
+  console.log(`   B started ${early} ms behind, then lined up with ${seeksAtStart} seek`);
+  assert.ok(seeksAtStart <= 2, 'one line-up, not repeated corrections');
+  await sleep(8000);
+  assert.equal(b.sp.calls.filter((c) => c.startsWith('PUT /me/player/seek')).length, seeksAtStart, 'left alone during the song');
   noErrors(a, b);
   await closeAll(a, b);
 });
