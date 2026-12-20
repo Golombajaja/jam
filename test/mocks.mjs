@@ -46,13 +46,16 @@ export const YT_MOCK = `
     constructor(el, opts) {
       window.__yt = this;
       this.opts = opts; this.ev = opts.events || {};
-      this.state = S.UNSTARTED; this.base = 0; this.since = 0; this.videoId = opts.videoId; this.rate = 1; this.stalls = 0;
+      const elem = typeof el === 'string' ? document.getElementById(el) : el;
+      window.__ytFrameAllow = elem.getAttribute && elem.getAttribute('allow');
+      const fromSrc = elem.src ? new URL(elem.src).pathname.split('/').pop() : null;
+      this.state = S.UNSTARTED; this.base = 0; this.since = 0; this.videoId = opts.videoId || fromSrc; this.rate = 1; this.stalls = 0;
       this.blocked = !!window.__ytBlockPlay; this.calls = [];
       const frame = document.createElement('div');
       frame.id = 'yt-fake'; frame.style.cssText = 'position:absolute;inset:0;background:#123;color:#fff';
       frame.textContent = 'fake video';
-      frame.addEventListener('click', () => { this.blocked = false; this._play(); });
-      (typeof el === 'string' ? document.getElementById(el) : el).replaceWith(frame);
+      frame.addEventListener('click', () => { this.calls.push('tap-on-video'); this.blocked = false; this._play(); });
+      elem.replaceWith(frame);
       setTimeout(() => { this._cue(this.videoId, 0); this.ev.onReady && this.ev.onReady({ target: this }); }, 50);
       setInterval(() => this._checkEnd(), 100);
     }
@@ -78,7 +81,15 @@ export const YT_MOCK = `
     }
     cueVideoById(o) { this.calls.push('cue'); this._cue(o.videoId, o.startSeconds); }
     loadVideoById(o) { this.calls.push('load'); clearTimeout(this._t); this._cue(o.videoId, o.startSeconds); if (!String(o.videoId).startsWith('NOEMBED')) { this.state = S.PAUSED; this._play(); } }
-    playVideo() { this.calls.push('play'); this._play(); }
+    // Like Chrome on Android: a play() sent during a tap on the page may start sound,
+    // because the iframe was given allow="autoplay".
+    playVideo() {
+      // (Playwright's own page reads count as activation in Chrome, so real taps are tracked instead.)
+      const tapped = performance.now() - (window.__lastTap || -1e9) < 5000;
+      this.calls.push('play' + (tapped ? '(tap)' : '') + (this.blocked ? '(blocked)' : ''));
+      if (this.blocked && !window.__ytIOS && tapped && /autoplay/.test(window.__ytFrameAllow || '')) this.blocked = false;
+      this._play();
+    }
     pauseVideo() { this.calls.push('pause'); clearTimeout(this._t); if (this.state === S.PLAYING || this.state === S.BUFFERING) { this.base = this._now(); this._set(S.PAUSED); } }
     seekTo(sec) {
       this.calls.push('seek');
@@ -94,6 +105,7 @@ export const YT_MOCK = `
     getPlayerState() { return this.state; }
     getVideoData() { return { video_id: this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
   }
+  for (const ev of ['click', 'touchend']) window.addEventListener(ev, (e) => { if (e.isTrusted) window.__lastTap = performance.now(); }, true);
   window.YT = { Player, PlayerState: S };
   setTimeout(() => window.onYouTubeIframeAPIReady && window.onYouTubeIframeAPIReady(), 10);
 })();

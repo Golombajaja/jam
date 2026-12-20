@@ -411,6 +411,10 @@ function renderStatus(s) {
     link.hidden = false;
     link.href = s.link;
     link.textContent = 'Open in TIDAL';
+  } else if (s.action === 'start-sound') {
+    btn.hidden = false;
+    btn.textContent = 'Start sound';
+    btn.onclick = () => engine?.kick();
   } else if (s.kind === 'spotify-connect' || s.action === 'spotify-connect') {
     btn.hidden = !spotifyConfigured();
     btn.textContent = s.kind === 'fallback' ? 'Use my Spotify Premium' : 'Connect Spotify';
@@ -673,6 +677,8 @@ function wireStaticUi() {
       if (!inside) d.close();
     });
   }
+  // Any tap in Jam counts as permission to play sound, so nobody has to tap the video.
+  for (const ev of ['click', 'touchend']) document.addEventListener(ev, () => engine?.kick(), true);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && room) {
       keepAwake();

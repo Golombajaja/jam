@@ -72,14 +72,21 @@ export class YouTubeSource {
     if (this.ready) return this.ready;
     this.ready = (async () => {
       const YT = await loadApi();
-      const host = document.createElement('div');
-      this.mount.replaceChildren(host);
+      // Our own iframe, so it is created with allow="autoplay": Chrome-based browsers on
+      // Android (Brave, Chrome) then let the video play with sound after any tap on Jam,
+      // instead of requiring a tap on the video itself.
+      const frame = document.createElement('iframe');
+      const params = new URLSearchParams({
+        enablejsapi: '1', playsinline: '1', controls: '0', disablekb: '1', rel: '0', fs: '0',
+        iv_load_policy: '3', modestbranding: '1', origin: location.origin,
+      });
+      frame.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params}`;
+      frame.allow = 'autoplay; encrypted-media; picture-in-picture';
+      frame.title = 'YouTube video player';
+      frame.setAttribute('frameborder', '0');
+      this.mount.replaceChildren(frame);
       await new Promise((resolve) => {
-        this.player = new YT.Player(host, {
-          width: '100%',
-          height: '100%',
-          videoId,
-          playerVars: { playsinline: 1, controls: 0, disablekb: 1, rel: 0, fs: 0, iv_load_policy: 3, modestbranding: 1 },
+        this.player = new YT.Player(frame, {
           events: {
             onReady: () => resolve(),
             onStateChange: (e) => this.onState(e.data),
@@ -140,7 +147,21 @@ export class YouTubeSource {
     if (b) this.wasBlocked = true;
     if (this.blocked === b) return;
     this.blocked = b;
-    this.cb.onStatus(b ? { kind: 'tap-video', text: 'Tap the video once to turn on sound sync.' } : null);
+    this.cb.onStatus(b ? { kind: 'tap-video', text: 'Your browser is waiting for a tap before it plays sound.', action: 'start-sound' } : null);
+  }
+
+  // Called straight from a tap anywhere in Jam. A play() sent during a tap is allowed to
+  // start sound, so this unlocks playback without touching the video.
+  kick() {
+    if (!this.player?.playVideo || !this.item || !this.wantPlaying) return;
+    const YT = window.YT;
+    const st = this.player.getPlayerState();
+    if (st === YT.PlayerState.PLAYING) return;
+    if (this.phase === 'starting' && Date.now() - this.commandAt < 1000 && !this.blocked) return;
+    if (this.lastExpected != null) this.player.seekTo(Math.max(0, this.lastExpected + this.lead) / 1000, true);
+    this.player.playVideo();
+    this.phase = 'starting';
+    this.commandAt = Date.now();
   }
 
   isAudible() {
@@ -174,6 +195,8 @@ export class YouTubeSource {
   // Called about twice a second and whenever the shared state changes.
   async sync(item, expectedMs, playing, rev) {
     this.mount.hidden = false;
+    this.wantPlaying = playing && expectedMs >= -this.lead;
+    this.lastExpected = expectedMs;
     if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref) {
       const wasPlaying = !!this.item && this.isAudible();
       this.item = item;

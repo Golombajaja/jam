@@ -16,10 +16,13 @@ async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = fals
   const ytData = [];
   await installYouTubeData(context, ytData);
   await context.route('https://www.youtube.com/iframe_api', (r) => r.fulfill({ contentType: 'text/javascript', body: YT_MOCK }));
+  await context.route('https://www.youtube.com/embed/**', (r) => r.fulfill({ contentType: 'text/html', body: '<!doctype html><title>embed</title>' }));
   await context.route('https://i.ytimg.com/**', (r) => r.fulfill({ contentType: 'image/png', body: PNG }));
   const sp = spotify || new SpotifyMock();
   await sp.install(context);
-  if (ytBlock) await context.addInitScript(() => { window.__ytBlockPlay = true; });
+  // ytBlock 'ios': only a tap on the video itself starts sound. true: like Chrome on Android,
+  // a tap anywhere on the page (within a few seconds) also allows it.
+  if (ytBlock) await context.addInitScript((mode) => { window.__ytBlockPlay = true; window.__ytIOS = mode === 'ios'; }, ytBlock);
   // a slow Android phone: ~0.9 s to start or seek, and a coarse 250 ms position clock
   if (ytSlow) await context.addInitScript(() => { window.__ytLatency = 900; window.__ytQuantize = 0.25; });
   const page = await context.newPage();
@@ -386,10 +389,10 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
 });
 
 await test('YouTube on a phone that needs a tap: shows hint, tap starts it in sync', async () => {
-  const a = await phone('A', 'iPhone 15', { ytBlock: true });
+  const a = await phone('A', 'iPhone 15', { ytBlock: 'ios' });
   await startJam(a, 'Ana');
   await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
-  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('Tap the video'), 'tap hint', 10000);
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('waiting for a tap'), 'tap hint', 10000);
   await a.click('#yt-fake');
   await waitFor(async () => !(await a.isVisible('#status')), 'hint gone');
   await sleep(3000);
@@ -397,6 +400,55 @@ await test('YouTube on a phone that needs a tap: shows hint, tap starts it in sy
   assert.ok(Math.abs(off[0]) <= 450, `after tap offset ${off} calls ${await a.evaluate(() => window.__yt.calls.join(','))}`);
   noErrors(a);
   await closeAll(a);
+});
+
+await test('Android: no tap on the video needed; any tap in Jam (or Start sound) starts it', async () => {
+  // Note: Playwright's evaluate() counts as a tap, so phone A is only driven by real
+  // clicks until sound has started; songs are added from phone B.
+  const a = await phone('A', 'Pixel 7', { ytBlock: true });
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await a.goto(`${BASE}${Q}&r=${code}`); // reopened page: no tap since it loaded
+  await a.waitForSelector('#view-room:not([hidden])');
+  await sleep(6000);
+  await b.evaluate(() => window.__jam.room.addItem({ source: 'youtube', ref: 'LONGLONGLON' }));
+  await waitFor(async () => (await a.isVisible('#status-btn')) && (await a.textContent('#status-btn')) === 'Start sound', 'Start sound button', 12000).catch(async (e) => {
+    console.log('calls', await a.evaluate(() => JSON.stringify(window.__yt && window.__yt.calls)), await a.evaluate(() => window.__ytBlockPlay));
+    throw e;
+  });
+  await a.click('#status-btn');
+  await waitFor(async () => !(await a.isVisible('#status')), 'hint gone', 5000);
+  assert.ok(/autoplay/.test(await a.evaluate(() => window.__ytFrameAllow)), 'iframe allows autoplay');
+  assert.equal(await a.evaluate(() => window.__yt.getPlayerState()), 1, 'plays after tapping Start sound');
+  assert.ok(!(await a.evaluate(() => window.__yt.calls.includes('tap-on-video'))), 'video itself never tapped');
+  await sleep(3500);
+  const off = (await offsets([a], (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000)))[0];
+  assert.ok(Math.abs(off) < 450, `in sync after start: ${off}`);
+  // next song: starts by itself, no tap
+  await b.evaluate(() => window.__jam.room.addItem({ source: 'youtube', ref: 'aaaaaaaaaaa' }));
+  await sleep(500);
+  await b.evaluate(() => window.__jam.room.next());
+  await waitFor(async () => (await a.evaluate(() => window.__yt.videoId)) === 'aaaaaaaaaaa' && (await a.evaluate(() => window.__yt.getPlayerState())) === 1, 'next song plays without a tap', 8000);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Android: a tap anywhere in Jam also starts sound', async () => {
+  const a = await phone('A', 'Pixel 7', { ytBlock: true });
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await a.goto(`${BASE}${Q}&r=${code}`);
+  await a.waitForSelector('#view-room:not([hidden])');
+  await sleep(6000);
+  await b.evaluate(() => window.__jam.room.addItem({ source: 'youtube', ref: 'LONGLONGLON' }));
+  await waitFor(async () => (await a.isVisible('#status-btn')), 'waiting for a tap', 12000);
+  await a.click('.section-head h3'); // the "Queue" heading, not a button
+  await waitFor(async () => !(await a.isVisible('#status')), 'sound started from a tap anywhere', 5000);
+  assert.equal(await a.evaluate(() => window.__yt.getPlayerState()), 1);
+  noErrors(a, b);
+  await closeAll(a, b);
 });
 
 await test('Spotify: sign-in (PKCE), plays in each phone\'s Spotify app, pause, drift fix, switch to YouTube', async () => {

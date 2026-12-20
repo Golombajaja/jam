@@ -107,6 +107,11 @@ export class Engine {
     return out;
   }
 
+  // A tap anywhere in Jam: let the YouTube player use it to start sound if it is waiting.
+  kick() {
+    if (this.activeName === 'youtube') this.sources.youtube.kick?.();
+  }
+
   ended(itemId) {
     const { pb, item } = this.current();
     if (!item || item.id !== itemId) return;
