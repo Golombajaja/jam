@@ -4,7 +4,8 @@ import { getAccessToken, spotifyLoggedIn, markSpotifyFree } from '../spotifyAuth
 
 export const SPOTIFY_API = 'https://api.spotify.com/v1';
 const POLL_MS = 4000;
-const DRIFT_MS = 1200;
+// Phones are only pulled back together when 30 s or more apart; anything less is left alone.
+const DRIFT_MS = 30000;
 const COMMAND_COOLDOWN_MS = 5000;
 const START_EARLY_MS = 250; // Spotify needs a moment to start; send the command slightly early
 
@@ -81,12 +82,12 @@ export class SpotifySource {
     this.cb.onStatus(s);
   }
 
-  async sync(item, expectedMs, playing) {
+  async sync(item, expectedMs, playing, rev) {
     if (!spotifyLoggedIn()) { this.setStatus(this.canPlay()); return; }
     if (this.busy) return;
     this.busy = true;
     try {
-      await this.syncInner(item, expectedMs, playing);
+      await this.syncInner(item, expectedMs, playing, rev);
     } catch (e) {
       this.handleError(e);
     } finally {
@@ -94,13 +95,14 @@ export class SpotifySource {
     }
   }
 
-  async syncInner(item, expectedMsAtCall, playing) {
+  async syncInner(item, expectedMsAtCall, playing, rev) {
     const changed = !this.item || this.item.id !== item.id;
     if (changed) { this.item = item; this.lastCommand = 0; this.lastPoll = 0; }
     const t0 = performance.now();
     const expectedNow = () => expectedMsAtCall + (playing ? performance.now() - t0 : 0);
 
     if (!playing) {
+      this.lastRev = rev;
       if (this.weArePlaying) {
         await spotifyFetch('/me/player/pause', { method: 'PUT' }).catch((e) => { if (e.status !== 403 && e.status !== 404) throw e; });
         this.weArePlaying = false;
@@ -123,6 +125,7 @@ export class SpotifySource {
       const rtt = performance.now() - sent;
       if (st?.item?.id === item.ref && st.is_playing && Math.abs(st.progress_ms + rtt / 2 - expectedNow()) < 2500) {
         this.weArePlaying = true;
+        this.lastRev = rev;
         this.lastPoll = Date.now();
         this.lastCommand = Date.now() - COMMAND_COOLDOWN_MS + 1500;
         this.setStatus(null);
@@ -130,7 +133,15 @@ export class SpotifySource {
       }
     }
     if (changed || !this.weArePlaying) {
+      this.lastRev = rev;
       await this.start(item, Math.max(0, expectedNow() + START_EARLY_MS));
+      return;
+    }
+    if (rev !== this.lastRev) {
+      // Someone seeked: apply it here too.
+      this.lastRev = rev;
+      await spotifyFetch(`/me/player/seek?position_ms=${Math.round(Math.max(0, expectedNow() + START_EARLY_MS))}`, { method: 'PUT' });
+      this.lastCommand = Date.now();
       return;
     }
     if (Date.now() - this.lastPoll < POLL_MS || Date.now() - this.lastCommand < COMMAND_COOLDOWN_MS) return;

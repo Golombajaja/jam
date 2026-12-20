@@ -48,7 +48,7 @@ export class Engine {
     this.blockStatus = can.ok ? null : can;
     this.note = note;
     if (can.ok) {
-      Promise.resolve(src.sync(play, expected, !!pb.playing)).catch((e) => console.warn('sync failed', e));
+      Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
     }
     this.emitStatus();
 
@@ -114,7 +114,7 @@ export class Engine {
     if (this.advancedFor === key) return;
     // Only trust "ended" near the real end, not after a stray stop.
     const expected = expectedPosition(pb, serverNow());
-    if (item.durationMs && expected < item.durationMs - 5000) return;
+    if (item.durationMs ? expected < item.durationMs - 5000 : expected < 5000) return;
     this.advancedFor = key;
     this.room.advanceFrom(itemId);
   }

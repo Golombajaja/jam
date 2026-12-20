@@ -3,20 +3,22 @@
 // Smoothness rules (every seek makes a phone rebuffer, which is what "lag" is):
 //  - Never send a second play/seek while the first one is still taking effect.
 //  - Judge drift from the median of several samples, not one noisy reading.
-//  - Small drift is ignored. Medium drift is fixed by playing slightly faster or
-//    slower for a few seconds (inaudible, no rebuffering). Only large drift seeks.
+//  - The playback speed is never changed. Songs are started precisely, and everything
+//    someone does (play, pause, seek, skip) is applied on every phone right away.
+//    Otherwise a song plays untouched, unless phones end up 30 s or more apart.
 //  - Each phone learns how long it takes to start after play/seek, and sends the
 //    command that much early, so it lands on time instead of needing another fix.
 //
 // One player instance is kept for the whole session: on iPhone, once a person
 // has tapped the video, later songs can start without another tap.
 
-const IGNORE_MS = 120;        // drift below this is left alone
-const SEEK_MS = 1500;         // drift above this is fixed by seeking
-const SETTLE_MS = 2500;       // after a start or seek, wait this long before judging drift
+const START_FIX_MS = 200;     // after waiting for a tap, a start this far off is lined up once
+// During a song, phones are only pulled back together when they are this far apart.
+// Anything less is left alone, so playback is never interrupted.
+const STEADY_SEEK_MS = 30000;
 const BLOCKED_AFTER_MS = 3500; // play() had no effect: the phone wants a tap
 const SAMPLES = 5;
-const MAX_LEAD_MS = 3000;
+const MAX_LEAD_MS = 2500;
 
 let apiPromise;
 function loadApi() {
@@ -52,13 +54,11 @@ export class YouTubeSource {
   resetItem() {
     this.phase = 'idle';      // idle | starting | playing
     this.commandAt = 0;       // when the last play/seek was sent
-    this.settleUntil = 0;
     this.samples = [];
-    this.rate = 1;
-    this.rateUntil = 0;
     this.cuedAt = 0;
     this.measureLead = false;
     this.corrections = 0;
+    this.wasBlocked = false;
     this.pendingLoad = false;
   }
 
@@ -99,13 +99,15 @@ export class YouTubeSource {
       if (this.phase === 'starting') {
         this.phase = 'playing';
         this.playingSince = Date.now();
-        this.quickChecked = false;
-        this.settleUntil = Date.now() + SETTLE_MS;
         this.samples = [];
         this.measureLead = true;
       }
     }
-    if (state === YT.PlayerState.ENDED && this.item) this.cb.onEnded(this.item.id);
+    if (state === YT.PlayerState.ENDED && this.item) {
+      // Only if the video that ended is this song's (not the previous one ending late).
+      const vid = this.player?.getVideoData?.()?.video_id;
+      if (!vid || vid === this.item.ref) this.cb.onEnded(this.item.id);
+    }
   }
 
   onError(code) {
@@ -133,6 +135,7 @@ export class YouTubeSource {
   }
 
   setBlocked(b) {
+    if (b) this.wasBlocked = true;
     if (this.blocked === b) return;
     this.blocked = b;
     this.cb.onStatus(b ? { kind: 'tap-video', text: 'Tap the video once to turn on sound sync.' } : null);
@@ -146,20 +149,6 @@ export class YouTubeSource {
 
   endedState() {
     return this.player?.getPlayerState?.() === window.YT?.PlayerState.ENDED;
-  }
-
-  setRate(r) {
-    if (this.rate === r) return;
-    this.rate = r;
-    this.player.setPlaybackRate?.(r);
-  }
-
-  // Closest available speeds just above and below 1 (YouTube offers 0.05 steps on most players).
-  nudgeRates() {
-    const rates = this.player.getAvailablePlaybackRates?.() || [];
-    const up = rates.filter((r) => r > 1 && r <= 1.25).sort((a, b) => a - b)[0];
-    const down = rates.filter((r) => r < 1 && r >= 0.75).sort((a, b) => b - a)[0];
-    return { up, down };
   }
 
   cue(videoId, ms) {
@@ -178,16 +167,16 @@ export class YouTubeSource {
     this.player.playVideo();
     this.phase = 'starting';
     this.commandAt = Date.now();
-    this.setRate(1);
   }
 
   // Called about twice a second and whenever the shared state changes.
-  async sync(item, expectedMs, playing) {
+  async sync(item, expectedMs, playing, rev) {
     this.mount.hidden = false;
     if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref) {
       const wasPlaying = !!this.item && this.isAudible();
       this.item = item;
       this.resetItem();
+      this.lastRev = rev;
       await this.ensurePlayer(item.ref);
       if (this.item !== item) return;
       // Moving on from a song while the Jam plays (often with the screen locked): don't cue,
@@ -206,8 +195,7 @@ export class YouTubeSource {
       this.player.loadVideoById({ videoId: item.ref, startSeconds: Math.max(0, expectedMs + this.lead) / 1000 });
       this.phase = 'starting';
       this.commandAt = Date.now();
-      this.setRate(1);
-      return;
+        return;
     }
     if (!this.player?.getPlayerState) return;
     const YT = window.YT;
@@ -216,10 +204,10 @@ export class YouTubeSource {
 
     // --- paused, or waiting for the shared start moment
     if (!playing || expectedMs < -this.lead) {
+      this.lastRev = rev;
       if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.BUFFERING) this.player.pauseVideo();
       this.phase = 'idle';
-      this.setRate(1);
-      this.setBlocked(false);
+        this.setBlocked(false);
       const target = Math.max(0, expectedMs);
       if (state === YT.PlayerState.CUED || state === YT.PlayerState.UNSTARTED) {
         // seekTo() would start a cued video, so re-cue at the right spot instead
@@ -247,62 +235,54 @@ export class YouTubeSource {
     }
     if (state !== YT.PlayerState.PLAYING) {
       if (state === YT.PlayerState.BUFFERING && this.phase === 'playing') return; // let it buffer
+      this.lastRev = rev;
       this.start(expectedMs, state);
       return;
     }
 
-    // --- playing: measure drift, correct gently
+    // --- playing
     this.phase = 'playing';
-    const pos = this.player.getCurrentTime() * 1000;
-    if (now < this.settleUntil) {
-      // One early look: a start that landed far off (e.g. after waiting for a tap) is fixed right away.
-      if (!this.quickChecked && now - (this.playingSince || 0) > 600) {
-        this.quickChecked = true;
-        if (Math.abs(pos - expectedMs) > SEEK_MS) {
-          this.player.seekTo(Math.max(0, expectedMs + this.lead) / 1000, true);
-          this.phase = 'starting';
-          this.commandAt = now;
-          this.samples = [];
-        }
-      }
+    if (rev !== this.lastRev) {
+      // Someone seeked (or resumed): apply it here too.
+      this.lastRev = rev;
+      this.seek(expectedMs, now);
       return;
     }
-    // while a speed nudge runs, the shared timeline moves at 1x and the video at `rate`
+    const pos = this.player.getCurrentTime() * 1000;
+    if (now - (this.playingSince || 0) < 400) return; // first moments after a start are noisy
     this.samples.push(pos - expectedMs);
     if (this.samples.length > SAMPLES) this.samples.shift();
-    if (this.samples.length < SAMPLES) return;
-    const drift = median(this.samples); // > 0: ahead, < 0: behind
 
     if (this.measureLead) {
-      // Learn this phone's start delay from how far off the first start landed.
+      // Right after a start: how far off did it land? Learn this phone's start delay from it.
+      // A start that had to wait for a tap began from a stale spot: line that one up once.
+      if (this.samples.length < 3) return;
+      const d0 = median(this.samples);
       this.measureLead = false;
-      this.lead = Math.min(MAX_LEAD_MS, Math.max(0, this.lead - drift));
-      localStorage.setItem('jam.yt.lead', String(Math.round(this.lead)));
-    }
-
-    if (this.rate !== 1) {
-      // finish the nudge once caught up (or after its planned time)
-      if (Math.abs(drift) < IGNORE_MS / 2 || now > this.rateUntil || Math.sign(drift) === Math.sign(this.rate - 1)) {
-        this.setRate(1);
-        this.samples = [];
+      const afterTap = this.wasBlocked;
+      this.wasBlocked = false;
+      // Only a normal start says something about this phone's start delay. A start after a
+      // tap began from a stale spot, and a huge miss means something else went wrong.
+      if (!afterTap && Math.abs(d0) < 1500) {
+        const learned = localStorage.getItem('jam.yt.lead') !== null;
+        this.lead = Math.min(MAX_LEAD_MS, Math.max(0, this.lead - d0 * (learned ? 0.5 : 1)));
+        localStorage.setItem('jam.yt.lead', String(Math.round(this.lead)));
       }
+      if (afterTap && Math.abs(d0) > START_FIX_MS) {
+        this.seek(expectedMs, now);
+      }
+      this.samples = [];
       return;
     }
-    const abs = Math.abs(drift);
-    if (abs < IGNORE_MS) return;
-    const { up, down } = this.nudgeRates();
-    const rate = drift < 0 ? up : down;
-    if (abs < SEEK_MS && rate) {
-      const ms = abs / Math.abs(rate - 1); // time needed at that speed to close the gap
-      if (ms <= 15000) {
-        this.setRate(rate);
-        this.rateUntil = now + ms + 500;
-        this.samples = [];
-        return;
-      }
-    }
-    if (abs < SEEK_MS && abs < 400) return; // no usable speed: small drift is better left alone than fixed by a stutter
-    // Large drift: one seek, aimed with the learned delay.
+
+    // Steady playback is never touched unless something went badly wrong (e.g. the
+    // network stalled the video): only then one seek brings it back.
+    if (this.samples.length < SAMPLES) return;
+    const drift = median(this.samples);
+    if (Math.abs(drift) > STEADY_SEEK_MS) this.seek(expectedMs, now);
+  }
+
+  seek(expectedMs, now) {
     this.corrections++;
     this.player.seekTo(Math.max(0, expectedMs + this.lead) / 1000, true);
     this.phase = 'starting';
@@ -317,7 +297,6 @@ export class YouTubeSource {
 
   stop() {
     if (this.player?.pauseVideo) this.player.pauseVideo();
-    if (this.player) this.setRate(1);
     this.item = null;
     this.mount.hidden = true;
     this.setBlocked(false);

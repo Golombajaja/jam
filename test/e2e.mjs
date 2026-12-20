@@ -317,7 +317,7 @@ await test('YouTube: synced playback, title filled in, embed-blocked video skipp
   await waitFor(async () => {
     const q = await b.evaluate(() => window.__jam.room.queue);
     return q[1].unplayable && (await pb(b)).itemId === q[2].id;
-  }, 'blocked video skipped', 15000);
+  }, 'blocked video skipped', 15000).catch(async (e) => { console.log('A calls', await a.evaluate(() => window.__yt.calls.join(',') + ' state ' + window.__yt.state + ' vid ' + window.__yt.videoId)); console.log(JSON.stringify(await pb(a))); throw e; });
   // pause stops the video on both phones
   await waitFor(async () => (await expected(a)) > 1000, 'third video playing', 8000).catch(async (e) => {
     console.log(JSON.stringify(await pb(a)), JSON.stringify(await a.evaluate(() => window.__jam.room.queue.map((x) => [x.ref, x.unplayable || '']))));
@@ -336,11 +336,14 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   const b = await phone('B', 'Pixel 7', { ytSlow: true });
   const code = await startJam(a, 'Ana');
   await joinJam(b, code, 'Ben');
+  // First song: each phone learns its own start delay (no corrections below 30 s, so a
+  // brand-new phone's very first start may be a little off).
+  await addSong(a, 'https://youtu.be/aaaaaaaaaaa');
   await addSong(a, 'https://youtu.be/LONGLONGLON');
   const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
-  await waitFor(async () => (await expected(a)) > 0, 'started');
-  // give each phone time to learn its start delay and settle
-  await sleep(9000);
+  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+  await waitFor(async () => (await pb(a)).itemId === q[1] && (await expected(a)) > 0, 'second song started', 25000);
+  await sleep(4000);
   const seeksBefore = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   let worst = 0;
   for (let i = 0; i < 20; i++) {
@@ -360,7 +363,20 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   const s2 = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   assert.ok(s2[1] - seeksAfter[1] <= 2, `resume used ${s2[1] - seeksAfter[1]} seeks on the slow phone`);
   const off = (await offsets([a, b], ytPos)).map(Math.abs);
-  assert.ok(Math.max(...off) <= 350, `after resume ${off}`);
+  assert.ok(Math.max(...off) <= 450, `after resume ${off}`);
+  const rateCalls = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.calls.filter((c) => c.startsWith('rate:')).length)));
+  assert.deepEqual(rateCalls, [0, 0], 'playback speed never changed');
+  // the slow phone falls 5 s behind (e.g. a network stall): left alone, no interruption
+  const before = await b.evaluate(() => window.__yt.seeks);
+  await b.evaluate(() => { const y = window.__yt; y.base = y._now() - 5; y.since = performance.now(); });
+  await sleep(5000);
+  assert.equal(await b.evaluate(() => window.__yt.seeks), before, 'no seek for 5 s apart');
+  // 31 s behind: pulled back once
+  await b.evaluate(() => { const y = window.__yt; y.base = Math.max(0, y._now() - 31); y.since = performance.now(); });
+  await a.evaluate(() => window.__jam.room.seekTo(60000));
+  await sleep(300);
+  await b.evaluate(() => { const y = window.__yt; y.base = Math.max(0, y._now() - 31); y.since = performance.now(); });
+  await waitFor(async () => Math.abs((await offsets([b], ytPos))[0]) < 600, 'pulled back after 30+ s apart', 12000);
   noErrors(a, b);
   await closeAll(a, b);
 });
@@ -374,7 +390,7 @@ await test('YouTube on a phone that needs a tap: shows hint, tap starts it in sy
   await waitFor(async () => !(await a.isVisible('#status')), 'hint gone');
   await sleep(3000);
   const off = await offsets([a], (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000));
-  assert.ok(Math.abs(off[0]) <= 450, `after tap offset ${off}`);
+  assert.ok(Math.abs(off[0]) <= 450, `after tap offset ${off} calls ${await a.evaluate(() => window.__yt.calls.join(','))}`);
   noErrors(a);
   await closeAll(a);
 });
@@ -407,10 +423,18 @@ await test('Spotify: sign-in (PKCE), plays in each phone\'s Spotify app, pause, 
   const both = Math.abs(a.sp.pos() - b.sp.pos());
   console.log(`   Spotify A vs B ${Math.round(both)} ms`);
   assert.ok(both < 800, `A vs B ${both}`);
-  // someone drags Ben's Spotify off by 5 s: corrected
+  // Ben's Spotify drifts 5 s: left alone (only 30 s or more is pulled back)
   b.sp.player.base -= 5000;
-  await waitFor(() => Math.abs(b.sp.pos() - a.sp.pos()) < 1300, 'drift corrected', 15000);
+  await sleep(9000);
+  assert.ok(!b.sp.calls.some((c) => c.startsWith('PUT /me/player/seek')), 'no seek below 30 s');
+  assert.ok(Math.abs(b.sp.pos() - a.sp.pos() + 5000) < 400, 'still 5 s apart, untouched');
+  // 35 s apart: pulled back together
+  b.sp.player.base -= 30000;
+  await waitFor(() => Math.abs(b.sp.pos() - a.sp.pos()) < 1300, 'drift of 35 s corrected', 15000);
   assert.ok(b.sp.calls.some((c) => c.startsWith('PUT /me/player/seek')), 'used seek');
+  // an explicit seek by Ana reaches Ben's Spotify at once
+  await a.evaluate(() => window.__jam.room.seekTo(20000));
+  await waitFor(() => Math.abs(b.sp.pos() - 20000) < 1500 && Math.abs(a.sp.pos() - 20000) < 1500, 'explicit seek applied on both', 8000);
   // pause from A
   await a.click('#btn-play');
   await waitFor(() => !a.sp.player.playing && !b.sp.player.playing, 'both Spotify apps paused');
