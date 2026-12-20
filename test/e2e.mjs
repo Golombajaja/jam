@@ -145,6 +145,31 @@ await test('Start, invite by link, join, presence', async () => {
   await closeAll(a);
 });
 
+await test('Starting a Jam deletes Jams unused for more than 40 days, and only those', async () => {
+  // Seeded with admin rights (the emulator accepts "Bearer owner"), so the rules are bypassed here.
+  const admin = (path, value) => fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, {
+    method: value === null ? 'DELETE' : 'PUT', headers: { Authorization: 'Bearer owner' }, body: value === null ? undefined : JSON.stringify(value),
+  });
+  const read = async (path) => (await fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const seeds = { STALE2: 41, FRESH3: 39 };
+  for (const [c, days] of Object.entries(seeds)) {
+    await admin(`rooms/${c}`, { meta: { createdAt: now - 60 * DAY, createdBy: 'x' }, queue: { s1: { source: 'youtube', ref: 'abc', order: 1 } } });
+    await admin(`activity/${c}`, now - days * DAY);
+  }
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await waitFor(async () => (await read('rooms/STALE2')) === null, 'the 41-day-old Jam is deleted', 5000);
+  assert.equal(await read('activity/STALE2'), null, 'its activity entry is deleted too');
+  assert.ok(await read('rooms/FRESH3'), 'the 39-day-old Jam is kept');
+  assert.ok(await read(`activity/${code}`), 'the new Jam has an activity entry');
+  noErrors(a);
+  await closeAll(a);
+  await admin('rooms/FRESH3', null);
+  await admin('activity/FRESH3', null);
+});
+
 await test('Join with typed code, wrong code, remembered name on reload', async () => {
   const a = await phone('A', 'iPhone 15');
   const b = await phone('B', 'Pixel 7');
