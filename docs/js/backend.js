@@ -168,6 +168,21 @@ export class Room {
     await update(this.r(`queue/${id}`), { order: T.orderAfterCurrent(others, cur) });
   }
 
+  // Move a song to position `index` (0 = top) of the shared queue, for everyone.
+  async moveTo(id, index) {
+    if (!this.itemById(id)) return;
+    const others = this.queue.filter((q) => q.id !== id);
+    const order = T.orderAt(others, index);
+    if (order !== null) {
+      await update(this.r(`queue/${id}`), { order });
+      return;
+    }
+    // no room left between the neighbours: renumber the whole queue 1, 2, 3, ...
+    const ids = others.map((q) => q.id);
+    ids.splice(Math.max(0, Math.min(index, ids.length)), 0, id);
+    await update(this.r('queue'), Object.fromEntries(ids.map((x, i) => [`${x}/order`, i + 1])));
+  }
+
   async removeItem(id) {
     if (this.data.playback?.itemId === id) await this.advanceFrom(id);
     await remove(this.r(`queue/${id}`));

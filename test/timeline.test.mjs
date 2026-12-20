@@ -36,6 +36,21 @@ const late = T.startItem('b', 0); // at 1500
 assert.equal(T.previous(late, q, 1500 + 10000).itemId, 'b', 'restart when late');
 assert.equal(T.previous(late, q, 1500 + 10000).positionMs, 0);
 assert.equal(T.previous(late, q, 1500 + 1000).itemId, 'a', 'go back when early');
+{
+  // orderAt: moving songs to any position
+  const q = [{ id: 'a', order: 1 }, { id: 'b', order: 2 }, { id: 'c', order: 3 }];
+  assert.equal(T.orderAt(q, 0), 0, 'top');
+  assert.equal(T.orderAt(q, 1), 1.5, 'between a and b');
+  assert.equal(T.orderAt(q, 3), 4, 'end');
+  assert.equal(T.orderAt(q, 99), 4, 'past the end is clamped');
+  assert.equal(T.orderAt(q, -5), 0, 'before the top is clamped');
+  assert.equal(T.orderAt([], 0), 1, 'empty queue');
+  // a song moved again and again between the same two neighbours: eventually no room, null
+  let lo = { order: 1 }; const hi = { order: 2 }; let n = 0; let o;
+  while ((o = T.orderAt([lo, hi], 1)) !== null && n < 200) { lo = { order: o }; n++; }
+  assert.ok(o === null && n > 20, `asks for renumbering after ${n} moves`);
+  console.log('timeline orderAt: passed');
+}
 console.log('timeline: all passed');
 {
   const q2 = T.sortedQueue({ a: { order: 1, source: 'youtube' }, t: { order: 2, source: 'tidal' } });

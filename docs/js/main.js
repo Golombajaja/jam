@@ -330,7 +330,12 @@ function frame() {
   requestAnimationFrame(frame);
 }
 
+let drag = null; // the song being dragged, if any (see startDrag)
+let queueStale = false; // a queue update arrived during a drag
+
 function renderQueue() {
+  if (drag) { queueStale = true; return; }
+  queueStale = false;
   const list = $('queue');
   const q = room.queue;
   const pb = room.data.playback;
@@ -353,10 +358,88 @@ function renderQueue() {
     s.className = 'qsub';
     s.textContent = it.unplayable ? `Can't play: ${it.unplayable}` : [it.artist, it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
     text.append(t, s);
-    li.append(text, badgeEl(it.source));
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'handle';
+    handle.setAttribute('aria-label', 'Drag to move');
+    handle.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+    handle.addEventListener('pointerdown', (e) => startDrag(e, li, handle));
+    handle.addEventListener('click', (e) => e.stopPropagation());
+    handle.addEventListener('contextmenu', (e) => e.preventDefault());
+    li.append(text, badgeEl(it.source), handle);
     li.addEventListener('click', () => openItemMenu(it.id));
     return li;
   }));
+}
+
+// Drag a song by its handle (≡). The song follows the finger, the others make room, and on
+// release the new position is saved to the shared queue, so every phone sees it.
+function startDrag(e, li, handle) {
+  if (drag || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  const items = [...$('queue').children];
+  const from = items.indexOf(li);
+  if (from < 0) return;
+  try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  const pageY = (y) => y + window.scrollY;
+  const rects = items.map((el) => { const r = el.getBoundingClientRect(); return { top: pageY(r.top), h: r.height }; });
+  // how far the other songs slide to make room: the dragged song's height plus its margins
+  const cs = getComputedStyle(li);
+  const step = rects[from].h + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom);
+  drag = { li, from, to: from, items, rects, step, startY: pageY(e.clientY), clientY: e.clientY, id: li.dataset.id, raf: 0, moved: false };
+  li.classList.add('dragging');
+  document.body.classList.add('drag-active');
+
+  const layout = () => {
+    const dy = pageY(drag.clientY) - drag.startY;
+    const center = rects[from].top + rects[from].h / 2 + dy;
+    let to = 0;
+    rects.forEach((r, i) => { if (i !== from && r.top + r.h / 2 < center) to++; });
+    drag.to = to;
+    li.style.transform = `translateY(${dy}px)`;
+    items.forEach((el, i) => {
+      if (i === from) return;
+      let shift = 0;
+      if (from < to && i > from && i <= to) shift = -step;
+      if (from > to && i < from && i >= to) shift = step;
+      el.style.transform = shift ? `translateY(${shift}px)` : '';
+    });
+  };
+  // keep scrolling while the finger rests near the top or bottom edge of the screen
+  const autoScroll = () => {
+    if (!drag) return;
+    const edge = 70;
+    const y = drag.clientY;
+    const v = !drag.moved ? 0 : y < edge ? -Math.ceil((edge - y) / 6) : y > window.innerHeight - edge ? Math.ceil((y - window.innerHeight + edge) / 6) : 0;
+    if (v) { window.scrollBy(0, v); layout(); }
+    drag.raf = requestAnimationFrame(autoScroll);
+  };
+  const move = (ev) => { if (ev.pointerId !== e.pointerId) return; ev.preventDefault(); drag.clientY = ev.clientY; if (Math.abs(ev.clientY - e.clientY) > 8) drag.moved = true; layout(); };
+  const end = (ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    handle.removeEventListener('pointermove', move);
+    handle.removeEventListener('pointerup', end);
+    handle.removeEventListener('pointercancel', end);
+    cancelAnimationFrame(drag.raf);
+    const { id, to } = drag;
+    const moved = ev.type === 'pointerup' && to !== from;
+    items.forEach((el) => { el.style.transform = ''; });
+    li.classList.remove('dragging');
+    document.body.classList.remove('drag-active');
+    drag = null;
+    if (moved) {
+      // show the new order right away; the shared queue confirms it a moment later
+      const list = $('queue');
+      const rest = items.filter((el) => el !== li);
+      rest.splice(to, 0, li);
+      list.append(...rest);
+      room.moveTo(id, to).catch((err) => { toast('Could not move the song. Try again.'); console.warn(err); renderQueue(); });
+    } else if (queueStale) renderQueue();
+  };
+  handle.addEventListener('pointermove', move);
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+  drag.raf = requestAnimationFrame(autoScroll);
 }
 
 function thumbEl(it) {
@@ -604,6 +687,10 @@ function openItemMenu(id) {
   if (url) { $('item-open').href = url; $('item-open').textContent = `Open in ${SOURCE_NAME[it.source]}`; }
   const isCurrent = room.data.playback?.itemId === id && !room.data.playback?.ended;
   $('item-next').hidden = isCurrent;
+  const pos = room.queue.findIndex((q) => q.id === id);
+  $('item-up').hidden = pos <= 0;
+  $('item-down').hidden = pos < 0 || pos >= room.queue.length - 1;
+  $('item-up').parentElement.hidden = $('item-up').hidden && $('item-down').hidden;
   $('item-play').hidden = !!it.unplayable;
   openDialog('dlg-item');
 }
@@ -664,6 +751,14 @@ function wireStaticUi() {
   });
   $('item-play').addEventListener('click', () => { room.playItem(menuItemId); closeDialog('dlg-item'); });
   $('item-next').addEventListener('click', () => { room.moveNext(menuItemId); closeDialog('dlg-item'); toast('Plays next'); });
+  const moveBy = (delta) => {
+    const i = room.queue.findIndex((q) => q.id === menuItemId);
+    if (i < 0) return;
+    room.moveTo(menuItemId, i + delta).catch((err) => { toast('Could not move the song. Try again.'); console.warn(err); });
+    closeDialog('dlg-item');
+  };
+  $('item-up').addEventListener('click', () => moveBy(-1));
+  $('item-down').addEventListener('click', () => moveBy(1));
   $('item-remove').addEventListener('click', () => { room.removeItem(menuItemId); closeDialog('dlg-item'); });
   for (const b of document.querySelectorAll('[data-close]')) {
     b.addEventListener('click', () => b.closest('dialog').close());

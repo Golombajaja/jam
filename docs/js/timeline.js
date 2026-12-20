@@ -49,6 +49,20 @@ export function orderAfterCurrent(queue, currentId) {
   return following ? (cur + following.order) / 2 : cur + 1;
 }
 
+// Order value that puts a song at position `index` of the queue. `others` is the sorted
+// queue without that song. Returns null when the neighbours are too close together to
+// fit a value between them (after very many moves); the caller then renumbers.
+export function orderAt(others, index) {
+  const i = Math.max(0, Math.min(index, others.length));
+  const before = others[i - 1];
+  const after = others[i];
+  if (!before && !after) return 1;
+  if (!before) return after.order - 1;
+  if (!after) return before.order + 1;
+  const mid = (before.order + after.order) / 2;
+  return mid > before.order && mid < after.order && after.order - before.order > 1e-9 ? mid : null;
+}
+
 export function orderAtEnd(queue) {
   return queue.length ? queue[queue.length - 1].order + 1 : 1;
 }

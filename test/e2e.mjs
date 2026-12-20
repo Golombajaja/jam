@@ -277,6 +277,119 @@ await test('Queue: play next, play now, remove (also the playing song)', async (
   await closeAll(a);
 });
 
+// Drag a song's handle with a real finger (touch events through the browser's input layer),
+// so that its middle ends up over the target song's top or bottom edge.
+async function touchDrag(page, fromId, targetIdx, edge = 'top', steps = 12) {
+  await page.evaluate(() => document.getElementById('queue').scrollIntoView({ block: 'center' }));
+  await sleep(100);
+  const box = await page.locator(`#queue li[data-id="${fromId}"] .handle`).boundingBox();
+  const t = await page.locator('#queue li').nth(targetIdx).boundingBox();
+  const toY = edge === 'top' ? t.y + 6 : edge === 'bottom' ? t.y + t.height - 6 : t.y + t.height / 2;
+  const x = box.x + box.width / 2; const y0 = box.y + box.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0 }] });
+  for (let i = 1; i <= steps; i++) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y0 + ((toY - y0) * i) / steps }] });
+    await sleep(16);
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await cdp.detach();
+}
+const order = (p) => p.evaluate(() => window.__jam.room.queue.map((x) => x.id));
+const shown = (p) => p.$$eval('#queue li', (els) => els.map((e) => e.dataset.id));
+
+await test('Queue is rearrangeable: drag on iPhone and Android, Move up/down, synced for everyone', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:30000', 'fake:30001', 'fake:30002', 'fake:30003', 'fake:30004']) await addSong(a, s);
+  await waitFor(async () => (await b.$$('#queue li')).length === 5, 'queue 5 on B');
+  const q = await order(a);
+  const playing = (await pb(a)).itemId;
+  assert.equal(playing, q[0]);
+
+  // iPhone: finger drags the last song up to second place
+  await touchDrag(a, q[4], 1, 'top');
+  const want1 = [q[0], q[4], q[1], q[2], q[3]];
+  await waitFor(async () => JSON.stringify(await order(b)) === JSON.stringify(want1), 'B sees the iPhone drag');
+  await waitFor(async () => JSON.stringify(await shown(b)) === JSON.stringify(want1) && JSON.stringify(await shown(a)) === JSON.stringify(want1), 'both lists show it');
+  assert.equal(await a.evaluate(() => document.getElementById('dlg-item').open), false, 'dragging does not open the song menu');
+  assert.equal((await pb(a)).itemId, playing, 'playback untouched');
+
+  // Android: mouse-style drag moves the second song to the bottom
+  await b.evaluate(() => document.getElementById('queue').scrollIntoView({ block: 'center' }));
+  await sleep(100);
+  const h = await b.locator(`#queue li[data-id="${q[4]}"] .handle`).boundingBox();
+  const last = await b.locator('#queue li').nth(4).boundingBox();
+  await b.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+  await b.mouse.down();
+  for (let i = 1; i <= 10; i++) { await b.mouse.move(h.x + h.width / 2, h.y + h.height / 2 + ((last.y + last.height - 4 - h.y - h.height / 2) * i) / 10); await sleep(16); }
+  await b.mouse.up();
+  const want2 = [q[0], q[1], q[2], q[3], q[4]];
+  await waitFor(async () => JSON.stringify(await order(a)) === JSON.stringify(want2), 'A sees the Android drag');
+  await waitFor(async () => JSON.stringify(await shown(a)) === JSON.stringify(want2), 'A list shows it');
+
+  // the playing song can be moved too, and keeps playing; the next song follows the new order
+  await touchDrag(a, q[0], 2, 'bottom');
+  const want3 = [q[1], q[2], q[0], q[3], q[4]];
+  await waitFor(async () => JSON.stringify(await order(b)) === JSON.stringify(want3), 'playing song moved');
+  assert.equal((await pb(b)).itemId, q[0], 'still playing the same song');
+  await b.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId === q[3], 'Next plays the song after it in the new order');
+
+  // a drag that ends where it started changes nothing; a tap on the song still opens the menu
+  await touchDrag(a, q[2], 1, 'middle', 3);
+  await sleep(300);
+  assert.deepEqual(await order(b), want3);
+  await a.click(`#queue li[data-id="${q[4]}"] .qtext`);
+  await waitFor(() => a.evaluate(() => document.getElementById('dlg-item').open), 'menu opens on tap');
+  assert.equal(await a.isVisible('#item-down'), false, 'last song has no Move down');
+  await a.click('#item-up');
+  const want4 = [q[1], q[2], q[0], q[4], q[3]];
+  await waitFor(async () => JSON.stringify(await order(b)) === JSON.stringify(want4), 'Move up synced');
+  await b.click(`#queue li[data-id="${q[1]}"] .qtext`);
+  await waitFor(() => b.evaluate(() => document.getElementById('dlg-item').open), 'menu opens on B');
+  assert.equal(await b.isVisible('#item-up'), false, 'first song has no Move up');
+  await b.click('#item-down');
+  const want5 = [q[2], q[1], q[0], q[4], q[3]];
+  await waitFor(async () => JSON.stringify(await order(a)) === JSON.stringify(want5), 'Move down synced');
+
+  // a song added by the other phone during a drag does not break the drag
+  await a.evaluate(() => document.getElementById('queue').scrollIntoView({ block: 'center' }));
+  await sleep(100);
+  const box = await a.locator(`#queue li[data-id="${q[3]}"] .handle`).boundingBox();
+  const cdp = await a.context().newCDPSession(a);
+  const x = box.x + box.width / 2; const y0 = box.y + box.height / 2;
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0 }] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y0 - 20 }] });
+  await addSong(b, 'fake:30005');
+  await sleep(500);
+  const top = await a.locator('#queue li').nth(0).boundingBox();
+  for (let i = 1; i <= 8; i++) { await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y0 - 20 + ((top.y + 4 - y0 + 20) * i) / 8 }] }); await sleep(16); }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await cdp.detach();
+  await waitFor(async () => { const o = await order(b); return o.length === 6 && o[0] === q[3]; }, 'drag during an update lands on top, new song kept');
+  await waitFor(async () => JSON.stringify(await shown(a)) === JSON.stringify(await order(a)) && (await shown(a)).length === 6, 'A list matches after the drag');
+
+  // after very many moves between the same two songs, the queue is renumbered and still right
+  await a.evaluate(async () => {
+    const { room } = window.__jam;
+    const ids = room.queue.map((x) => x.id);
+    for (let i = 0; i < 70; i++) await room.moveTo(ids[i % 2 ? 1 : 2], 1);
+  });
+  // the gap between song 1 and the moved song halves each time, so this forced a renumbering
+  // (without renumbering, 70 halvings would leave gaps far below 1e-9 and break the order)
+  const gaps = await b.evaluate(() => { const o = window.__jam.room.queue.map((x) => x.order); return o.slice(1).map((v, i) => v - o[i]); });
+  assert.ok(Math.min(...gaps) > 1e-9, `renumbered, gaps: ${gaps}`);
+  await waitFor(async () => { const o = await order(b); return o.length === 6 && new Set(o).size === 6; }, 'many moves still a valid queue');
+  const orders = await b.evaluate(() => window.__jam.room.queue.map((x) => x.order));
+  assert.ok(orders.every((v, i) => i === 0 || v > orders[i - 1]), `orders strictly increasing: ${orders}`);
+
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
 await test('Phone that goes offline catches up when back', async () => {
   const a = await phone('A', 'iPhone 15');
   const b = await phone('B', 'Pixel 7');
