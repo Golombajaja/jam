@@ -8,7 +8,8 @@ const STATE = 'jam.spotify.state';
 export const SPOTIFY_ACCOUNTS = 'https://accounts.spotify.com';
 
 export function redirectUri() {
-  return location.origin + location.pathname;
+  // Must match the redirect URI registered with Spotify exactly, whichever way the app was opened.
+  return location.origin + location.pathname.replace(/index\.html$/, '');
 }
 
 export function spotifyConfigured() {
