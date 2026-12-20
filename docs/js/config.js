@@ -2,9 +2,17 @@
 // they are public identifiers that every web app ships to the browser.
 export const CONFIG = {
   // Firebase web app config (Project settings → Your apps → Web).
-  firebase: null,
+  firebase: {
+    "apiKey": "AIzaSyD0RpJy4dmtI-xLC4dxprsGNXrCKwQwkNs",
+    "authDomain": "jams-4db9d.firebaseapp.com",
+    "databaseURL": "https://jams-4db9d-default-rtdb.europe-west1.firebasedatabase.app",
+    "projectId": "jams-4db9d",
+    "storageBucket": "jams-4db9d.firebasestorage.app",
+    "messagingSenderId": "120530353751",
+    "appId": "1:120530353751:web:54e83d0b818ec31a21ad12"
+  },
   // Spotify app Client ID (developer.spotify.com/dashboard).
-  spotifyClientId: '',
+  spotifyClientId: "",
   // Optional: YouTube Data API v3 key, enables in-app YouTube search.
-  youtubeApiKey: '',
+  youtubeApiKey: "",
 };
