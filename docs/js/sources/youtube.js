@@ -17,7 +17,7 @@
 // has tapped the video, later songs can start without another tap.
 
 const START_FIX_MS = 200;     // when a new song starts (or after a tap), a phone this far off is lined up once
-const RECHECK_MS = 300;       // that line-up itself landed this far off (rare): one more try, then never again
+const RECHECK_MS = 250;       // that line-up itself landed this far off (rare): one more try, then never again
 // During a song, phones are only pulled back together when they are this far apart.
 // Anything less is left alone, so playback is never interrupted.
 const STEADY_SEEK_MS = 30000;
