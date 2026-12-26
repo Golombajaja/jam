@@ -142,3 +142,71 @@ export function pickSameRecording(song, videos, byCode = false) {
   }
   return best;
 }
+
+// --- Recommended songs: any official upload of the song will do, not one exact recording.
+
+// "Song (Live at Wembley)", "Song - Remix": a version nobody asked for. Only the part in
+// brackets or after a dash counts, so that "Live Forever" stays a normal title.
+export function unwantedVersion(title) {
+  const t = String(title || '').replace(GUESTS, ' ');
+  const extra = [...t.matchAll(/[([]([^)\]]*)[)\]]/g)].map((m) => m[1]);
+  const dash = /\s[-–—]\s(.*)$/.exec(t.replace(/[([][^)\]]*[)\]]/g, ' '));
+  if (dash) extra.push(dash[1]);
+  return extra.some((x) => versionWords(titleWords(x).words).size > 0);
+}
+
+export const titleKey = (title) => [...coreWords(String(title || '').replace(GUESTS, ' '))].join(' ');
+
+// "Daft Punk feat. Pharrell Williams & Nile Rodgers" → ["daft punk", "pharrell williams", "nile rodgers"].
+// The whole credit comes first, because "Simon & Garfunkel" is one act.
+export function artistNames(credit) {
+  const parts = String(credit || '').split(/\s*(?:,|;|&|\+|\s(?:feat\.?|ft\.?|featuring|with|and|x|vs\.?)\s)\s*/i);
+  return [...new Set([credit, ...parts].map(normalize).filter(Boolean))];
+}
+
+// The one name that stands for the artist when songs in a row should not be by the same one.
+export const mainArtist = (credit) => artistNames(credit)[1] || artistNames(credit)[0] || '';
+
+// What a queue item is called without the extras of a video title:
+// "Rick Astley - Never Gonna Give You Up (Official Video)" by "RickAstleyVEVO" → title and artist.
+export function songOf(item) {
+  const channel = String(item.artist || '').replace(/\s+-\s+Topic$/i, '').replace(/VEVO$/i, '').trim();
+  let title = String(item.title || '')
+    .replace(/[([][^)\]]*\b(?:official|video|audio|lyrics?|visuali[sz]er|hd|hq|4k|remaster(?:ed)?|mv|m\/v|explicit)\b[^)\]]*[)\]]/gi, ' ')
+    .replace(/\s+\|.*$/, '').replace(/\s+/g, ' ').trim();
+  const m = /^(.+?)\s+[-–—]\s+(.+)$/.exec(title);
+  if (!m || (item.source === 'spotify' && channel)) return { title, artist: channel };
+  const [, left, right] = m;
+  const is = (a, b) => normalize(a).replace(/ /g, '') === normalize(b).replace(/ /g, '');
+  // TIDAL songs typed by hand are "Song – Artist", videos are usually "Artist - Song".
+  if (channel && is(right, channel)) return { title: left, artist: right };
+  if (item.source === 'tidal') return channel ? { title, artist: channel } : { title: left, artist: right, unsure: true };
+  if (/^(?:\d{4} )?remaster/i.test(right) && channel) return { title: left, artist: channel };
+  return { title: right, artist: left, unsure: !is(left, channel) };
+}
+
+// song: { title, artist, durationMs? }. video as above. Returns a penalty, or null if this isn't
+// an official upload of that song in its normal version.
+export function officialUpload(song, video) {
+  if (video.embeddable === false || !(video.durationMs >= 75000 && video.durationMs <= 12 * 60000)) return null;
+  const off = song.durationMs ? Math.abs(video.durationMs - song.durationMs) : 0;
+  if (off > 45000) return null; // a video may have an intro, but not a different song's length
+  const names = artistNames(song.artist);
+  const want = titleWords(song.title).words;
+  if (!want.size) return null;
+  let penalty = off / 10000 + (video.restriction ? 1 : 0);
+  const label = labelDelivery(video.description);
+  if (label) {
+    if (unwantedVersion(label.title) || ALBUM_HINT.test(normalize(label.album))) return null;
+    if (!sameSet(want, titleWords(label.title).words)) return null;
+    return label.artists.some((a) => names.includes(normalize(a))) ? penalty : null;
+  }
+  const own = ownChannel(video.channel, names);
+  if (!own) return null;
+  if (unwantedVersion(video.title) || /\b(?:teaser|trailer|behind the scenes|making of|live|reaction|snippet|preview|subtitul\w*|legendado|letra)\b/i.test(video.title.replace(GUESTS, ' ')) && !/\blive\b/i.test(song.title)) return null;
+  const got = songOf({ title: video.title, artist: own, source: 'youtube' });
+  const clean = (t) => new Set([...titleWords(normalize(String(t).replace(GUESTS, ' ')).replace(VIDEO_NOISE, ' ')).words]);
+  if (!sameSet(clean(song.title), clean(got.title))) return null;
+  if (!/\bofficial\b/i.test(video.title)) penalty += 2;
+  return penalty + (/\baudio\b/i.test(video.title) ? 0 : 0.5);
+}

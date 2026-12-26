@@ -37,8 +37,16 @@
             "addedByName": { ".validate": "newData.isString() && newData.val().length <= 40 && (newData.val() === data.val() || newData.parent().child('addedBy').val() === auth.uid)" },
             "addedAt": { ".validate": "newData.isNumber()" },
             "unplayable": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "rec": { ".validate": "newData.isBoolean()" },
             "$other": { ".validate": false }
           }
+        },
+        "settings": {
+          ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && newData.exists() && root.child('rooms').child($code).child('meta').exists()",
+          ".validate": "newData.hasChildren(['autoplay', 'since'])",
+          "autoplay": { ".validate": "newData.isBoolean()" },
+          "since": { ".validate": "newData.isNumber()" },
+          "$other": { ".validate": false }
         },
         "playback": {
           ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && newData.exists() && root.child('rooms').child($code).child('meta').exists()",

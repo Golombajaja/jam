@@ -7,6 +7,8 @@ import {
 import { parseLink, tidalUrl } from './links.js';
 import { expectedPosition } from './timeline.js';
 import { Engine } from './engine.js';
+import { Autoplay } from './autoplay.js';
+import { findRecommended } from './similar.js';
 import {
   lookup, search, searchAvailable, findYouTubeMatch, matchFor, knownTidal, tidalNeedsName, forgetTidal, youtubeSearchesUsedUp, searchesBackAt,
 } from './meta.js';
@@ -26,6 +28,7 @@ const LS = { name: 'jam.name', room: 'jam.room', share: 'jam.pendingShare' };
 
 let room = null;
 let engine = null;
+let autoplay = null;
 let wakeLock = null;
 let seeking = false;
 let toastTimer = 0;
@@ -261,17 +264,26 @@ async function enterRoom(code, name) {
     canMatch: !!CONFIG.youtubeApiKey,
     searchesUsedUp: youtubeSearchesUsedUp,
   });
+  autoplay = new Autoplay(room, {
+    findSongs: (basis) => (TEST && window.__findSongs ? window.__findSongs(basis) : findRecommended(basis)),
+    serverNow,
+    myUid,
+    onState: renderAfter,
+  });
   room.subscribe((data, key) => {
+    if (key === 'settings') { renderAfter(); autoplay.check(); return; }
     if (key === 'queue') fillMissingMeta();
     if (key !== 'members') renderQueue(); // also marks which song is playing
     if (key === 'members') renderMembers();
     renderNow();
     engine.tick();
+    autoplay.check();
   });
+  quietly(room.ensureSettings());
   room.unsubs.push(onConnectionChange((c) => { $('offline').hidden = c; }));
   keepAwake();
   renderSpotifyButton();
-  window.__jam = { room, engine, serverNow }; // for automated tests
+  window.__jam = { room, engine, autoplay, serverNow }; // for automated tests
 
   const pendingShare = localStorage.getItem(LS.share);
   if (pendingShare) {
@@ -285,6 +297,8 @@ async function leaveRoom() {
   if (!room) return;
   engine?.destroy();
   engine = null;
+  autoplay?.destroy();
+  autoplay = null;
   const left = room;
   room = null;
   quietly(left.leave()); // without internet this can take forever, so don't wait for it
@@ -354,19 +368,38 @@ function renderNow() {
 
   if (!it) {
     $('now-title').textContent = pb?.ended ? 'The queue has ended' : 'Nothing playing';
-    $('now-sub').textContent = pb?.ended ? 'Add a song to keep the Jam going' : 'Add a song and invite your friends';
+    $('now-sub').textContent = pb?.ended ? (autoplay?.state === 'looking' ? 'Looking for a song that fits…' : 'Add a song to keep the Jam going') : 'Add a song and invite your friends';
     $('art').hidden = true;
     $('art-empty').hidden = false;
     $('seek').disabled = true;
     return;
   }
   $('now-title').textContent = itemTitle(it);
-  $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.rec && 'recommended', it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
   const isVideo = it.source === 'youtube' || it.source === 'tidal'; // TIDAL plays as its YouTube version
   $('art').hidden = isVideo || !it.thumb;
   $('art-empty').hidden = isVideo || !!it.thumb;
   if (!isVideo && it.thumb && $('art').getAttribute('src') !== it.thumb) $('art').src = it.thumb;
   $('seek').disabled = !it.durationMs;
+}
+
+// The switch for what comes after the queue. It is hidden while the database still has the old
+// rules and can't store it; the Jam then ends with its queue, as before.
+function renderAfter() {
+  const set = room?.data.settings;
+  $('after').hidden = !set;
+  if (!set) return;
+  const state = autoplay?.state || '';
+  $('btn-after').setAttribute('aria-checked', String(!!set.autoplay));
+  $('btn-keep').hidden = !(set.autoplay && state === 'rest');
+  $('after-text').textContent = !set.autoplay ? 'Off: the music stops after the last song' : {
+    looking: 'Looking for songs that fit your Jam…',
+    searches: `No more songs can be looked up today (everyone using Jam shares the limit). It goes on around ${searchesBackAt()}. Until then, add songs with a YouTube link.`,
+    nothing: 'No fitting song found. Add another song, and Jam tries again.',
+    offline: 'Songs can’t be looked up right now. Jam keeps trying.',
+    rest: 'Is anyone still listening?',
+  }[state] || 'On: Jam goes on with songs that fit yours';
+  if (room.data.playback?.ended) renderNow();
 }
 
 // Runs continuously: progress bar and countdown.
@@ -418,6 +451,12 @@ function renderQueue() {
     const s = document.createElement('div');
     s.className = 'qsub';
     s.textContent = it.unplayable ? `Can't play: ${it.unplayable}` : [it.artist, it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+    if (it.rec && !it.unplayable) {
+      const r = document.createElement('span');
+      r.className = 'rec';
+      r.textContent = 'Recommended';
+      s.prepend(r, it.artist ? ' · ' : '');
+    }
     text.append(t, s);
     const handle = document.createElement('button');
     handle.type = 'button';
@@ -809,7 +848,7 @@ function openItemMenu(id) {
   if (!it) return;
   menuItemId = id;
   $('item-title').textContent = itemTitle(it);
-  $('item-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  $('item-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.rec && 'recommended', it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
   const url = openUrl(it);
   $('item-open').hidden = !url;
   if (url) { $('item-open').href = url; $('item-open').textContent = `Open in ${SOURCE_NAME[it.source]}`; }
@@ -857,6 +896,11 @@ function wireStaticUi() {
   });
   $('btn-next').addEventListener('click', () => act(room.next()));
   $('btn-prev').addEventListener('click', () => act(room.prev()));
+  $('btn-after').addEventListener('click', () => {
+    const on = !room.data.settings?.autoplay;
+    act(room.setAutoplay(on).then(() => { if (on) autoplay?.wanted(); }));
+  });
+  $('btn-keep').addEventListener('click', () => act(room.keepRecommending().then(() => autoplay?.wanted())));
   const seek = $('seek');
   let seekItem = null;
   seek.addEventListener('input', () => {

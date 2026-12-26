@@ -163,6 +163,18 @@ await test('A Jam unused for more than 40 days can no longer be read or revived'
   await allowed(update(ref(db), { [`rooms/${old}`]: null, [`activity/${old}`]: null }));
 });
 
+await test('What comes after the queue: only the switch and the mark on recommended songs', async () => {
+  const at = (path) => ref(db, `rooms/${room}/${path}`);
+  await allowed(set(at('settings'), { autoplay: true, since: 1 }));
+  await refused(set(at('settings'), { autoplay: 'yes', since: 1 }), 'not a yes or no');
+  await refused(set(at('settings'), { autoplay: true }), 'without a time');
+  await refused(set(at('settings'), { autoplay: true, since: 1, junk: 1 }), 'unknown setting');
+  await refused(remove(at('settings')), 'deleting the settings');
+  await refused(set(ref(db, `rooms/${code()}/settings`), { autoplay: true, since: 1 }), 'settings of a Jam that does not exist');
+  await allowed(set(at('queue/rec1'), { source: 'youtube', ref: 'x', order: 1, rec: true, addedAt: 1 }));
+  await refused(set(at('queue/rec2'), { source: 'youtube', ref: 'x', order: 1, rec: 'x' }), 'a mark that is not a yes or no');
+});
+
 goOffline(db);
 if (failures) { console.log(`\n${failures} rules test(s) failed`); process.exit(1); }
 console.log('rules: all passed');

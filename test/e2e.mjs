@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { testConfig, YT_MOCK, SpotifyMock, PNG, installYouTubeData } from './mocks.mjs';
+import { testConfig, YT_MOCK, SpotifyMock, PNG, installYouTubeData, FIND_SONGS } from './mocks.mjs';
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8080/jam/';
 const Q = '?test=1&emu=127.0.0.1:9000';
@@ -16,7 +16,7 @@ let testNo = 0;
 let failures = 0;
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
 
-async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '', tidalLookup = '' } = {}) {
+async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '', tidalLookup = '', recommend = false } = {}) {
   const context = await browser.newContext({ ...devices[deviceName], serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
   await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey, tidalLookup) }));
   const ytData = [];
@@ -31,6 +31,8 @@ async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = fals
   if (ytBlock) await context.addInitScript((mode) => { window.__ytBlockPlay = true; window.__ytIOS = mode === 'ios'; }, ytBlock);
   // a slow Android phone: ~0.9 s to start or seek, and a coarse 250 ms position clock
   if (ytSlow) await context.addInitScript(() => { window.__ytLatency = 900; window.__ytQuantize = 0.25; });
+  // Recommendations are switched on only in the tests about them.
+  await context.addInitScript(recommend ? FIND_SONGS : "window.__findSongs = async () => ({ songs: [], problem: 'nothing' });");
   const page = await context.newPage();
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(String(e)));
@@ -1187,6 +1189,7 @@ await test('A Jam can be started while the database still has its old rules, and
   await a.reload();
   await a.waitForSelector('#view-room:not([hidden])');
   assert.equal(await a.textContent('#room-code'), code, 'the Jam can be opened again');
+  await waitFor(() => b.isVisible('#after'), 'the switch appears on every phone');
   await a.click('#btn-leave');
   await a.waitForSelector('#view-home:not([hidden])');
   assert.notEqual(await startJam(a, 'Ana'), code, 'new Jams start under the new rules');
@@ -1370,6 +1373,151 @@ await test('After an update, a phone never mixes old and new files; the app open
   await page.goto('http://127.0.0.1:8099/?r=GHJKLM');
   assert.equal(await page.title(), 'two', 'opens without a connection');
   await context.close();
+});
+
+const queueOf = (p) => p.evaluate(() => window.__jam.room.queue);
+const recs = async (p) => (await queueOf(p)).filter((q) => q.rec);
+
+await test('After the queue: recommended songs go on, one phone looks them up, added songs come first, the switch stops it for all', async () => {
+  const a = await phone('A', 'iPhone 15', { recommend: true });
+  const b = await phone('B', 'Pixel 7', { recommend: true });
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'fake:200000');
+  await waitFor(async () => (await recs(b)).length === 2, 'two songs are kept ready');
+  await sleep(2500);
+  assert.equal((await recs(a)).length, 2, 'and no more than two');
+  assert.equal((await a.evaluate(() => window.__finds)) + (await b.evaluate(() => window.__finds)), 1, 'one lookup by one phone');
+  assert.equal(await b.locator('.qitem .rec').count(), 2, 'they are marked');
+  // a song someone adds plays before them
+  await addSong(b, 'fake:9000');
+  const q = await waitFor(async () => { const x = await queueOf(a); return x.length === 4 && x; }, 'added');
+  assert.deepEqual(q.map((x) => !!x.rec), [false, false, true, true]);
+  await a.click('#btn-next');
+  await waitFor(async () => (await pb(b)).itemId === q[1].id, 'the added song');
+  // it ends by itself and the recommended one follows without a gap in the plan
+  await waitFor(async () => (await pb(b)).itemId === q[2].id, 'the recommended song', 15000);
+  await waitFor(async () => (await recs(a)).length === 3, 'the next one is ready again');
+  await a.screenshot({ path: '/tmp/shots/after-on.png' });
+  // removed, moved and skipped like any other
+  const [, r2, r3] = await recs(a);
+  await b.evaluate((id) => window.__jam.room.moveTo(id, 0), r3.id);
+  await waitFor(async () => (await queueOf(a))[0].id === r3.id, 'moved');
+  await b.evaluate((id) => window.__jam.room.removeItem(id), r2.id);
+  await waitFor(async () => !(await queueOf(a)).some((x) => x.title === r2.title), 'removed');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) >= 5, 'replaced by others');
+  // switched off on B: waiting ones leave, the playing one goes on, then silence
+  await b.click('#btn-after');
+  await waitFor(async () => (await a.getAttribute('#btn-after', 'aria-checked')) === 'false', 'A sees it is off');
+  const cur = (await pb(a)).itemId;
+  const left = await queueOf(a);
+  assert.equal(left[left.length - 1].id, cur, 'nothing waits after the playing song');
+  await a.screenshot({ path: '/tmp/shots/after-off.png' });
+  await a.click('#btn-next');
+  await waitFor(async () => (await pb(b)).ended === true, 'the queue ends');
+  await sleep(3000);
+  assert.equal((await pb(b)).ended, true, 'and stays ended');
+  // switched on again: goes on right away
+  await a.click('#btn-after');
+  await waitFor(async () => { const x = await pb(b); return x.playing && !x.ended; }, 'music again', 12000);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('After the queue: phones that try at the same moment add one song and start it once', async () => {
+  const ps = await Promise.all(['iPhone 15', 'Pixel 7', 'iPhone SE'].map((d, i) => phone('ABC'[i], d, { recommend: true })));
+  const [a, b, c] = ps;
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await joinJam(c, code, 'Cleo');
+  // without waiting for turns, and nothing prepared: the worst case
+  for (const p of ps) await p.evaluate(() => { window.__jam.autoplay.myUid = () => ''; window.__findDelay = 1500; });
+  await addSong(a, 'fake:4000');
+  const first = await waitFor(async () => (await pb(c))?.itemId, 'plays');
+  await waitFor(async () => (await recs(c)).length >= 1, 'a song came');
+  await waitFor(async () => (await pb(c)).itemId !== first && (await expected(c)) > 300, 'and plays', 12000);
+  await sleep(2500);
+  for (const p of ps) {
+    const q = await queueOf(p);
+    assert.equal(q.filter((x) => x.rec).length, 3, 'the playing one and two waiting');
+    assert.equal((await pb(p)).itemId, q[1].id, 'no song was skipped');
+    assert.equal(new Set(q.map((x) => x.order)).size, q.length);
+  }
+  noErrors(...ps);
+  await closeAll(...ps);
+});
+
+await test('After the queue: another phone steps in for a locked one; a late song still starts', async () => {
+  const a = await phone('A', 'iPhone 15', { recommend: true });
+  const b = await phone('B', 'Pixel 7', { recommend: true });
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await waitFor(async () => (await a.textContent('#member-count')) === '2', 'both listed');
+  const uids = await Promise.all([a, b].map((p) => p.evaluate(() => window.__jam.autoplay.myUid())));
+  const firstPhone = uids[0] < uids[1] ? a : b;
+  await firstPhone.evaluate(() => { window.__findNever = true; });
+  await addSong(a, 'fake:3000');
+  await waitFor(async () => (await pb(a))?.ended === true, 'the song ends before anything was found', 10000);
+  await waitFor(async () => { const x = await pb(a); return x.playing && !x.ended; }, 'the other phone found one', 25000);
+  assert.equal((await recs(a))[0].id, (await pb(b)).itemId);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('After the queue: problems are explained, an old Jam stays silent when opened, forgotten Jams rest', async () => {
+  const a = await phone('A', 'iPhone 15', { recommend: true });
+  const code = await startJam(a, 'Ana');
+  await a.evaluate(() => { window.__findProblem = 'searches'; });
+  await addSong(a, 'fake:3000');
+  await waitFor(async () => /today .*goes on around/.test(await a.textContent('#after-text')), 'used up is explained');
+  await a.screenshot({ path: '/tmp/shots/after-used-up.png' });
+  await waitFor(async () => (await pb(a)).ended === true, 'ended', 10000);
+  // opened again later: nobody was listening, so nothing starts by itself
+  await a.reload();
+  await a.waitForSelector('#view-room:not([hidden])');
+  await sleep(5000);
+  assert.equal((await pb(a)).ended, true, 'stays silent');
+  assert.equal(await a.evaluate(() => window.__finds), 0);
+  // after many recommended songs in a row Jam asks
+  await a.evaluate(async () => {
+    const { room } = window.__jam;
+    for (let i = 0; i < 40; i++) await room.addRecommended({ source: 'fake', ref: `fake:${20000 + i}`, title: `T${i}` }, room.queue[room.queue.length - 1].id);
+    await room.playItem(room.queue[room.queue.length - 1].id);
+  });
+  await a.waitForSelector('#btn-keep:not([hidden])');
+  assert.equal(await a.evaluate(() => window.__finds), 0, 'no lookups for a Jam nobody listens to');
+  await a.click('#btn-keep');
+  await waitFor(async () => (await recs(a)).length === 42, 'goes on after a tap');
+  assert.equal(await a.isVisible('#btn-keep'), false);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('After the queue: with the database rules from before, everything else works and the switch stays hidden', async () => {
+  const url = 'http://127.0.0.1:9000/.settings/rules.json?ns=demo-before-default-rtdb';
+  const put = (rules) => fetch(url, { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: JSON.stringify(rules) });
+  const current = JSON.parse(fs.readFileSync('database.rules.json', 'utf8'));
+  const before = structuredClone(current);
+  delete before.rules.rooms.$code.settings;
+  delete before.rules.rooms.$code.queue.$item.rec;
+  assert.equal((await put(before)).status, 200);
+  const a = await phone('A', 'iPhone 15', { recommend: true });
+  await a.route('**/jam/js/backend.js', async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, body: (await res.text()).replace('demo-jam-default-rtdb', 'demo-before-default-rtdb') });
+  });
+  await startJam(a, 'Ana');
+  await addSong(a, 'fake:3000');
+  await waitFor(async () => (await pb(a))?.ended === true, 'the queue ends as before', 10000);
+  await sleep(2500);
+  assert.equal(await a.isVisible('#after'), false);
+  assert.deepEqual(await a.evaluate(() => [window.__finds, window.__jam.room.queue.length]), [0, 1]);
+  // the new rules arrive: the switch is there the next time someone opens the Jam
+  assert.equal((await put(current)).status, 200);
+  await a.reload();
+  await a.waitForSelector('#after:not([hidden])');
+  noErrors(a);
+  await closeAll(a);
 });
 
 await test('Screenshots of every screen (visual check)', async () => {

@@ -246,3 +246,17 @@ export class SpotifyMock {
 }
 
 export const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+
+// Stand-in for finding songs: endless "fake" songs of the given length, and a count of the lookups.
+export const FIND_SONGS = `(() => {
+  window.__finds = 0; window.__songLength = 30000; window.__findDelay = 100;
+  window.__findSongs = async ({ removed }) => {
+    window.__finds++;
+    window.__removedSeen = removed.map((x) => x.title);
+    if (window.__findNever) await new Promise(() => {});
+    await new Promise((r) => setTimeout(r, window.__findDelay));
+    if (window.__findProblem) return { songs: [], problem: window.__findProblem };
+    const n = Math.floor(Math.random() * 1e6);
+    return { songs: [1, 2, 3].map((i) => ({ source: 'fake', ref: 'fake:' + (window.__songLength + n % 1000 + i), title: 'Tip ' + n + '.' + i, artist: 'Band ' + i, durationMs: window.__songLength })) };
+  };
+})();`;

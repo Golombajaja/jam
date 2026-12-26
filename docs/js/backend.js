@@ -7,6 +7,7 @@ import {
 import { CONFIG } from './config.js';
 import * as T from './timeline.js';
 import { safeThumb } from './thumbs.js';
+import { indexForAdded, keyAfter, upcoming } from './recommend.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
@@ -152,7 +153,7 @@ export class Room {
   constructor(code) {
     this.code = code;
     this.base = `rooms/${code}`;
-    this.data = { queue: {}, members: {}, playback: null };
+    this.data = { queue: {}, members: {}, playback: null, settings: null };
     this.queue = [];
     this.unsubs = [];
     this.lastOrder = new Map(); // where each song was, also after it was removed
@@ -203,7 +204,7 @@ export class Room {
 
   subscribe(cb) {
     const waiting = new Set(['queue', 'playback']);
-    const handlers = ['queue', 'members', 'playback'].map((key) =>
+    const handlers = ['queue', 'members', 'playback', 'settings'].map((key) =>
       onValue(this.r(key), (s) => {
         this.data[key] = s.val();
         if (key === 'queue') {
@@ -246,7 +247,8 @@ export class Room {
     const pbNow = this.data.playback;
     const order = playNext && pbNow?.itemId
       ? T.orderAfterCurrent(this.queue, pbNow.itemId)
-      : T.orderAtEnd(this.queue);
+      // What people add plays before the recommended songs waiting at the end.
+      : T.orderAt(this.queue, indexForAdded(this.queue, pbNow?.itemId)) ?? T.orderAtEnd(this.queue);
     const newRef = push(this.r('queue'));
     const clean = Object.fromEntries(Object.entries({
       ...withinLimits(item), order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
@@ -257,6 +259,59 @@ export class Room {
     await this.transition((pb, now) =>
       (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid) : null));
     return newRef.key;
+  }
+
+  // --- after the queue: recommended songs, or silence. One setting for the whole Jam.
+
+  // A Jam without the setting gets it from the first phone that opens it. Returns false if the
+  // database refuses it, because it still has the rules from before recommendations existed.
+  async ensureSettings() {
+    await this.loaded;
+    try {
+      await runTransaction(this.r('settings'), (cur) => (cur ? undefined : { autoplay: true, since: serverNow() }), { applyLocally: false });
+      return true;
+    } catch (e) {
+      if (/permission[_ ]denied/i.test(`${e?.code} ${e?.message}`)) return false;
+      throw e;
+    }
+  }
+
+  async setAutoplay(autoplay) {
+    await set(this.r('settings'), { autoplay, since: serverNow() });
+    if (!autoplay) await this.dropRecommended();
+  }
+
+  // Someone is still listening: count the recommended songs from here again.
+  keepRecommending() {
+    return this.setAutoplay(true);
+  }
+
+  // Recommended songs that haven't played yet leave the queue.
+  async dropRecommended() {
+    const pb = this.data.playback;
+    const waiting = upcoming(this.queue, pb?.itemId).filter((q) => q.rec);
+    if (waiting.length) await update(this.r('queue'), Object.fromEntries(waiting.map((q) => [q.id, null])));
+  }
+
+  // Adds a recommended song after `lastId`. Every phone uses the same key for that place, so
+  // when several try at the same moment the database takes only one. Returns whether it was this one.
+  async addRecommended(song, lastId) {
+    const last = this.queue[this.queue.length - 1];
+    if (!last || last.id !== lastId || !this.data.settings?.autoplay) return false;
+    const key = keyAfter(lastId);
+    const item = Object.fromEntries(Object.entries({
+      ...withinLimits(song), order: last.order + 1, rec: true, addedAt: serverNow(),
+    }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    const res = await runTransaction(this.r(`queue/${key}`), (cur) => (cur ? undefined : item), { applyLocally: false });
+    if (!res.committed) return false;
+    this.touch();
+    if (!this.data.settings?.autoplay) await remove(this.r(`queue/${key}`)); // switched off in the same moment
+    return true;
+  }
+
+  // The queue ended before the recommended song was there: play it now, once.
+  startAfterEnd(id) {
+    return this.transition((pb, now) => (pb?.ended ? T.startItem(id, now, pb.rev || 0, uid) : null));
   }
 
   async moveNext(id) {

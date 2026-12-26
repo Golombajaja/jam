@@ -111,6 +111,13 @@
         <button class="chip" type="button" data-help>Help</button>
       </div>
     </div>
+    <div id="after" class="after" hidden>
+      <button id="btn-after" class="after-btn" type="button" role="switch" aria-checked="true" aria-labelledby="after-label" aria-describedby="after-text">
+        <span class="after-words"><span id="after-label" class="after-label">Recommend songs after the queue</span><span id="after-text" class="after-text"></span></span>
+        <span class="switch" aria-hidden="true"></span>
+      </button>
+      <button id="btn-keep" class="btn small primary" type="button" hidden>Keep playing</button>
+    </div>
     <ol id="queue" class="queue"></ol>
     <p id="queue-empty" class="hint center-text">No songs yet.</p>
     <div class="fab-space"></div>
@@ -156,6 +163,8 @@
       <dt><span class="badge tidal">TIDAL</span></dt>
       <dd id="help-tidal"></dd>
     </dl>
+    <h4>What happens when the queue ends?</h4>
+    <p>With <b>Recommend songs after the queue</b> switched on, Jam goes on with songs that fit what you added. You can move, skip or remove them like any other song, and songs you add play before them. Switched off, the music stops after the last song. The switch is the same for everyone in the Jam.</p>
     <h4>I hear nothing</h4>
     <p>Tap <b>Start sound</b> if you see it, and turn up your phone’s volume. Some browsers wait for a tap before they play sound.</p>
     <h4>The music stops</h4>
