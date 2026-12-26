@@ -204,6 +204,31 @@ for (const [name, opts, firstMax, laterMax] of PHONES) {
   p.engine.destroy();
 }
 {
+  // two videos in a row that may not be embedded: both are skipped, and the one after them plays
+  const p = await simPhone({ seed: 12, latency: 120, songs: ['LONGLONGLON', 'NOEMBED0001', 'NOEMBED0002', 'LONGLONGL0N'] });
+  const skipped = [];
+  p.yt.cb.onUnplayable = (id) => { skipped.push(id); p.room.itemById(id).unplayable = 'x'; p.room.advanceFrom(id); };
+  await run(4000);
+  await p.room.advanceFrom('s0');
+  await run(12000);
+  assert.deepEqual(skipped, ['s1', 's2']);
+  assert.deepEqual([p.room.data.playback.itemId, window.__yt.getPlayerState()], ['s3', 1], 'the next good song plays');
+  assert.ok(Math.abs(p.off()) < 200);
+  p.engine.destroy();
+}
+{
+  // a late error of the previous video doesn't skip the new song
+  const p = await simPhone({ seed: 13, latency: 120, songs: SONGS });
+  let skipped = 0;
+  p.yt.cb.onUnplayable = () => { skipped++; };
+  await run(4000);
+  await p.room.advanceFrom('s0');
+  window.__yt.ev.onError({ data: 150 });
+  await run(4000);
+  assert.deepEqual([skipped, window.__yt.getPlayerState()], [0, 1]);
+  p.engine.destroy();
+}
+{
   // the playing song disappeared from the queue: the Jam moves on instead of waiting forever
   const p = await simPhone({ seed: 11, latency: 120, songs: SONGS });
   await run(3000);

@@ -31,6 +31,7 @@ const SETTLE_MS = 400;        // the first moments after a start are noisy
 const MEASURE_MS = 900;       // how long a start is measured, reading the position often
 const MEASURE_EVERY_MS = 60;
 const MEASURE_WINDOW_MS = 300;
+const ERROR_CHECK_MS = 1500;
 const LOAD_TIMEOUT_MS = 20000; // the player never reported back: start over
 
 let apiPromise;
@@ -198,9 +199,23 @@ export class YouTubeSource {
 
   onError(code) {
     if (!this.item) return;
-    // Ignore a late error from a video that was already replaced.
+    // An error can still come from the previous video. YouTube doesn't say which video it means,
+    // and still names the previous one when the new one is refused. So wait a moment: a video
+    // that works has been cued or started by then, a refused one stays "unstarted".
     const vid = this.player?.getVideoData?.()?.video_id;
-    if (vid && vid !== this.item.ref) return;
+    if (vid && vid !== this.item.ref) {
+      const { item } = this;
+      if (this.loadedId !== item.ref) return; // the new one hasn't even been asked for
+      setTimeout(() => {
+        if (this.item !== item || this.loadedId !== item.ref || !this.ready) return;
+        if (this.player.getPlayerState() === window.YT.PlayerState.UNSTARTED) this.fail(code);
+      }, ERROR_CHECK_MS);
+      return;
+    }
+    this.fail(code);
+  }
+
+  fail(code) {
     if (![2, 100, 101, 150].includes(code)) {
       // A problem of this phone's player, not of the video: others may well hear the song.
       if (!this.retried) { this.retried = true; this.pendingLoad = true; return; }

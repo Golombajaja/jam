@@ -71,10 +71,12 @@ export const YT_MOCK = `
     _dur() { return DUR[this.videoId] || 20; }
     _checkEnd() { if (this.state === S.PLAYING && this._now() >= this._dur()) { this.base = this._dur(); this._set(S.ENDED); } }
     _cue(id, start) {
-      if (String(id).startsWith('NOEMBED')) { this.videoId = id; setTimeout(() => this.videoId === id && this.ev.onError && this.ev.onError({ data: 150 }), 30); return; }
-      this.videoId = id; this.base = start || 0; this._set(S.CUED);
+      if (String(id).startsWith('NOEMBED')) { this.videoId = id; this.state = S.UNSTARTED; const wasFine = this.fine; this.fine = false;
+        setTimeout(() => { if (this.videoId !== id) return; this.ev.onError && this.ev.onError({ data: 150 }); if (wasFine) this.named = id; }, 30); return; }
+      this.videoId = id; this.named = id; this.fine = true; this.base = start || 0; this._set(S.CUED);
     }
     _play() {
+      if (String(this.videoId).startsWith('NOEMBED')) return; // refused videos don't react to play
       if (this.blocked) { this.calls.push('play-blocked'); return; }
       if (this.state === S.PLAYING || this.state === S.BUFFERING) return;
       const pos = this.base; this._set(S.BUFFERING);
@@ -107,7 +109,8 @@ export const YT_MOCK = `
     getCurrentTime() { const q = window.__ytQuantize; const t = this._now(); return q ? Math.floor(t / q) * q : t; }
     getDuration() { return this.state === S.CUED || this.state === S.UNSTARTED ? 0 : this._dur(); }
     getPlayerState() { return this.state; }
-    getVideoData() { return { video_id: this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
+    // like the real player: when a video is refused, the error comes while the previous one is still named
+    getVideoData() { return { video_id: this.named || this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
   }
   for (const ev of ['click', 'touchend']) window.addEventListener(ev, (e) => { if (e.isTrusted) window.__lastTap = performance.now(); }, true);
   window.YT = { Player, PlayerState: S };
