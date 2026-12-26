@@ -12,6 +12,7 @@ the same moment, wherever they are. Friends join with a link or QR code, no acco
 TIDAL can't be controlled by other apps, and its developer player only plays 30-second previews,
 which is why TIDAL songs play as their YouTube version. TIDAL links don't reveal the song's name
 to a website either, so it is typed once; each phone remembers it for 30 days.
+TIDAL songs start like every other song; the 15 s start mentioned below no longer applies.
 
 Optional Spotify sign-in: with a `spotifyClientId`, Jam remote-controls each signed-in person's own
 Spotify app instead. Spotify allows this only for people with Premium whose email you added by hand
@@ -29,7 +30,7 @@ a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app 
   `at` the song was at `positionMs`." Every phone computes where the song should be now
   from Firebase's server clock and nudges its own player if it is off. Changes are made in
   transactions, so two people pressing Next at once skip one song.
-- New songs start 1.5 s in the future, so every phone can buffer and starts together.
+- New songs start 1.5 s in the future (15 s for TIDAL), so every phone can buffer and starts together.
 
 ## Setup
 
