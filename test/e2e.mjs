@@ -169,6 +169,36 @@ await test('Starting a Jam deletes Jams unused for more than 40 days, and only t
   await admin('activity/FRESH3', null);
 });
 
+await test("Privacy: pictures from unknown sites are never loaded; leaving takes the name off one's songs", async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const outside = [];
+  await b.ctx.route('https://tracker.example/**', (r) => { outside.push(r.request().url()); return r.abort(); });
+  const code = await startJam(a, 'Anna');
+  await addSong(a, 'fake:200000');
+  // stored without the rules, like a picture saved before they were tightened
+  const put = await fetch(`http://127.0.0.1:9000/rooms/${code}/queue/evil.json?ns=demo-jam-default-rtdb`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer owner' },
+    body: JSON.stringify({ source: 'fake', ref: 'fake:100000', order: 9, title: 'Evil', thumb: 'https://tracker.example/p.png' }),
+  });
+  assert.ok(put.ok);
+  await joinJam(b, code, 'Ben');
+  await waitFor(async () => (await b.locator('.qitem').count()) === 2, 'both songs are shown');
+  await waitFor(async () => /added by Anna/.test(await b.textContent('#queue')), 'the name is shown');
+  // details over the database's limits are trimmed or left out instead of losing the whole song
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'fake', ref: 'fake:5', title: 'L'.repeat(300), durationMs: 9e9, thumb: 'https://tracker.example/q.png' }));
+  const long = (await a.evaluate(() => window.__jam.room.queue)).find((q) => q.ref === 'fake:5');
+  assert.deepEqual([long.title.length, long.durationMs, long.thumb], [200, undefined, undefined]);
+  await a.click('#btn-leave');
+  await a.waitForSelector('#view-home:not([hidden])');
+  await waitFor(async () => !/Anna/.test(await b.textContent('#view-room')), 'the name is gone');
+  assert.equal(await b.locator('.qitem').count(), 3, 'the songs stay');
+  assert.deepEqual(outside, []);
+  assert.deepEqual(a.errors.concat(b.errors), []);
+  await closeAll(a, b);
+});
+
 await test('Join with typed code, wrong code, remembered name on reload', async () => {
   const a = await phone('A', 'iPhone 15');
   const b = await phone('B', 'Pixel 7');
