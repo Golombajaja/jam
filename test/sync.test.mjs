@@ -100,8 +100,8 @@ const RUNS = 300;
 const PHONES = [
   ['fast phone', { latency: 120 }, 60, 60],
   ['medium phone, coarse clock', { latency: 500, quantize: 0.25 }, 300, 250],
-  ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 330, 250],
-  ['slow phone joining mid-song, player loads slowly', { latency: 900, quantize: 0.25, loadMs: 900, joinAt: 8000 }, 330, 250],
+  ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 300, 250],
+  ['slow phone joining mid-song, player loads slowly', { latency: 900, quantize: 0.25, loadMs: 900, joinAt: 8000 }, 300, 250],
 ];
 for (const [name, opts, firstMax, laterMax] of PHONES) {
   const off = [[], [], []];
