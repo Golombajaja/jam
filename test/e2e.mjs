@@ -1157,11 +1157,14 @@ await test('No connection when starting: clear message, trying again works', asy
   await closeAll(a);
 });
 
-await test('A Jam can be started while the database still has its old rules', async () => {
-  // a separate database that has the rules from before Jams had an activity entry
-  const old = { rules: { rooms: { $code: { '.read': 'auth != null', '.write': 'auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)' } } } };
-  const put = await fetch('http://127.0.0.1:9000/.settings/rules.json?ns=demo-old-default-rtdb', { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: JSON.stringify(old) });
-  assert.equal(put.status, 200);
+await test('A Jam can be started while the database still has its old rules, and goes on when the new ones come', async () => {
+  // a separate database that starts with the rules from before Jams had an activity entry
+  const setRules = async (file) => {
+    const put = await fetch('http://127.0.0.1:9000/.settings/rules.json?ns=demo-old-default-rtdb', { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: fs.readFileSync(file) });
+    assert.equal(put.status, 200);
+  };
+  await fetch('http://127.0.0.1:9000/.json?ns=demo-old-default-rtdb', { method: 'DELETE', headers: { Authorization: 'Bearer owner' } });
+  await setRules('test/old-database.rules.json');
   const useOld = (p) => p.route('**/jam/js/backend.js', async (r) => {
     const res = await r.fetch();
     await r.fulfill({ response: res, body: (await res.text()).replace('demo-jam-default-rtdb', 'demo-old-default-rtdb') });
@@ -1175,6 +1178,18 @@ await test('A Jam can be started while the database still has its old rules', as
   await waitFor(async () => (await expected(a)) > 500, 'plays on A');
   const act = await (await fetch(`http://127.0.0.1:9000/activity.json?ns=demo-old-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
   assert.equal(act, null, 'the old rules really were in force');
+  // the new rules are published while the Jam is running: it carries on
+  await setRules('database.rules.json');
+  await addSong(a, 'fake:30000');
+  await waitFor(async () => (await order(b)).length === 2, 'songs can still be added');
+  await b.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId === (await order(a))[1], 'and skipped');
+  await a.reload();
+  await a.waitForSelector('#view-room:not([hidden])');
+  assert.equal(await a.textContent('#room-code'), code, 'the Jam can be opened again');
+  await a.click('#btn-leave');
+  await a.waitForSelector('#view-home:not([hidden])');
+  assert.notEqual(await startJam(a, 'Ana'), code, 'new Jams start under the new rules');
   noErrors(a, b);
   await closeAll(a, b);
 });
