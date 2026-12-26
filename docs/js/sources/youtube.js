@@ -31,6 +31,8 @@ const SETTLE_MS = 400;        // the first moments after a start are noisy
 const MEASURE_MS = 900;       // how long a start is measured, reading the position often
 const MEASURE_EVERY_MS = 60;
 const MEASURE_WINDOW_MS = 300;
+const LAST_MOMENT_MS = 150;   // the next song is loaded at the latest when this much of the current one is left (see lastMoment)
+const SAME_TIMELINE_MS = 250;
 const ERROR_CHECK_MS = 1500;
 const LOAD_TIMEOUT_MS = 20000; // the player never reported back: start over
 
@@ -86,6 +88,9 @@ export class YouTubeSource {
     const lead = savedLead();
     this.lead = lead ?? DEFAULT_LEAD_MS; // learned start delay of this phone
     this.learned = lead === null ? 0 : 1; // how many starts it was learned from
+    this.rolling = false; // sound has been going on without anyone pausing or stopping it
+    this.loadNow = false; // the engine asks for the next song right away
+    this.slack = 0;       // how late this page's timers may be (see Engine.beat)
     this.resetItem();
   }
 
@@ -101,9 +106,11 @@ export class YouTubeSource {
     this.retried = false;
     this.corrections = 0;
     this.wasBlocked = false;
+    this.origin = undefined;
     this.recheck = false;
     this.songStart = true; // the next measurement is this song's start check
     this.pendingLoad = false;
+    this.early = false;       // it was started before its time, to avoid silence
   }
 
   canPlay() {
@@ -176,6 +183,7 @@ export class YouTubeSource {
     const YT = window.YT;
     if (state === YT.PlayerState.PLAYING) {
       this.setBlocked(false);
+      this.rolling = true;
       this.sendMeta();
       if (this.phase === 'starting') {
         this.phase = 'playing';
@@ -193,7 +201,8 @@ export class YouTubeSource {
     if (state === YT.PlayerState.ENDED && this.item) {
       // Only if the video that ended is this song's (not the previous one ending late).
       const vid = this.player?.getVideoData?.()?.video_id;
-      if (!vid || vid === this.item.ref) this.cb.onEnded(this.item.id);
+      if (this.pendingLoad) this.cb.onReady(); // the next song is waiting for its moment: don't leave silence
+      else if (!vid || vid === this.item.ref) this.cb.onEnded(this.item.id);
     }
   }
 
@@ -244,7 +253,7 @@ export class YouTubeSource {
   }
 
   setBlocked(b) {
-    if (b) this.wasBlocked = true;
+    if (b) { this.wasBlocked = true; this.rolling = false; }
     if (this.blocked === b) return;
     this.blocked = b;
     this.cb.onStatus(b ? { kind: 'tap-video', text: 'Your browser is waiting for a tap before it plays sound.', action: 'start-sound' } : null);
@@ -280,6 +289,7 @@ export class YouTubeSource {
   }
 
   cue(videoId, ms) {
+    this.rolling = false;
     this.loadedId = videoId;
     this.cuedAt = ms;
     this.player.cueVideoById({ videoId, startSeconds: ms / 1000 });
@@ -310,7 +320,7 @@ export class YouTubeSource {
     }
     // A repeat of a looping song (a new round) starts like any new song.
     if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref || this.item.round !== item.round) {
-      const wasPlaying = !!this.item && this.isAudible();
+      const wasPlaying = !!this.item && (this.isAudible() || this.rolling);
       this.item = item;
       this.resetItem();
       this.lastRev = rev;
@@ -326,22 +336,32 @@ export class YouTubeSource {
     if (this.failedHere) return;
     if (this.pendingLoad) {
       if (!playing) { this.pendingLoad = false; this.cue(item.ref, Math.max(0, expectedMs)); return; }
-      if (expectedMs < -this.lead) return; // the previous song keeps going / silence until the shared start
+      // The previous song keeps going until the shared start. But if it has run out, or is about
+      // to, the next one starts now and is lined up later: a locked phone must not go silent.
+      const wait = Math.min(-this.lead - expectedMs, this.rolling ? this.soundLeft() - this.lastMoment() : Infinity);
+      if (wait > this.slack && !this.loadNow) return;
+      this.early = expectedMs < -this.lead - 1;
       this.pendingLoad = false;
       this.loadedId = item.ref;
       this.player.loadVideoById({ videoId: item.ref, startSeconds: Math.max(0, expectedMs + this.lead) / 1000 });
       this.phase = 'starting';
       this.missed = Math.max(0, -(expectedMs + this.lead));
       this.commandAt = Date.now();
+      this.rolling = true;
+      this.loadNow = false;
       return;
     }
+    this.loadNow = false;
     const YT = window.YT;
     const state = this.player.getPlayerState();
     const now = Date.now();
 
     // --- paused, or waiting for the shared start moment
-    if (!playing || expectedMs < -this.lead) {
+    if (!playing || (expectedMs < -this.lead && !this.early)) {
       this.lastRev = rev;
+      this.origin = undefined;
+      this.early = false;
+      this.rolling = false;
       if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.BUFFERING) this.player.pauseVideo();
       this.phase = 'idle';
       this.setBlocked(false);
@@ -387,12 +407,19 @@ export class YouTubeSource {
 
     // --- playing
     this.phase = 'playing';
+    const origin = now - expectedMs; // when the song began, on the shared timeline
     if (rev !== this.lastRev) {
-      // Someone seeked (or resumed): apply it here too.
       this.lastRev = rev;
-      this.seek(expectedMs, now);
-      return;
+      // Someone seeked (or resumed): apply it here too. But if the song just goes on as it was
+      // (this phone was offline, and hears that the others are where it is), leave it alone.
+      if (this.origin === undefined || Math.abs(origin - this.origin) > SAME_TIMELINE_MS) {
+        this.origin = origin;
+        this.seek(expectedMs, now);
+        return;
+      }
     }
+    this.origin = origin;
+    if (this.early && expectedMs < 0) return; // line it up once the shared start has come
     const pos = this.player.getCurrentTime() * 1000;
     if (now - (this.playingSince || 0) < SETTLE_MS) return;
     this.samples.push({ at: now, d: pos - expectedMs });
@@ -403,6 +430,7 @@ export class YouTubeSource {
       if (this.samples.length < 3 || now - this.samples[0].at < MEASURE_MS) return;
       const d0 = measuredOffset(this.samples);
       this.measureLead = false;
+      this.early = false;
       const afterTap = this.wasBlocked;
       this.wasBlocked = false;
       // Only a normal start says something about this phone's start delay. A start after a
@@ -447,12 +475,38 @@ export class YouTubeSource {
     this.samples = [];
   }
 
+  // On a phone that starts quickly, this has to be less than its start delay. Otherwise every song
+  // would begin a little earlier than the one before, and this phone would run ahead of the others.
+  lastMoment() {
+    return Math.min(LAST_MOMENT_MS, this.lead / 2);
+  }
+
+  // How long this phone still has sound from the video that is in the player now.
+  soundLeft() {
+    if (!this.ready || this.player.getPlayerState() === window.YT.PlayerState.ENDED) return 0;
+    if (!this.isAudible()) return 0;
+    const left = this.player.getDuration() * 1000 - this.player.getCurrentTime() * 1000;
+    return left > 0 ? left : 0;
+  }
+
+  // The real length of this song, once its own video plays.
+  lengthMs(itemId) {
+    if (!this.ready || this.item?.id !== itemId || this.pendingLoad || this.phase !== 'playing') return 0;
+    const vid = this.player.getVideoData?.()?.video_id;
+    return !vid || vid === this.item.ref ? (this.player.getDuration?.() || 0) * 1000 : 0;
+  }
+
+  // How long until the next song has to be loaded, `endMs` before the shared end of this one.
+  handOverIn(endMs) {
+    return Math.max(0, Math.min(endMs - this.lead, this.soundLeft() - this.lastMoment()));
+  }
+
   // How soon the engine should look again, if sooner than its usual twice a second: exactly
   // when the start command is due, and often while a start is being measured.
   wakeIn(expectedMs, playing) {
     if (!this.ready || !this.item || !playing) return null;
     const untilStart = -this.lead - expectedMs;
-    if (untilStart > 0) return untilStart + 1;
+    if (untilStart > 0) return Math.max(0, Math.min(untilStart, this.pendingLoad && this.rolling ? this.soundLeft() - this.lastMoment() : Infinity)) + 1;
     return this.measureLead && this.phase === 'playing' ? MEASURE_EVERY_MS : null;
   }
 
@@ -463,6 +517,8 @@ export class YouTubeSource {
   stop() {
     if (this.ready) this.player.pauseVideo();
     this.item = null;
+    this.rolling = false;
+    this.loadNow = false;
     this.wantPlaying = false;
     if (this.failedHere) { this.failedHere = false; this.cb.onStatus(null); }
     this.mount.hidden = true;

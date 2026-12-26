@@ -369,20 +369,22 @@ export class Room {
     return this.transition((pb, now) => T.previous(pb, this.queue, now, uid));
   }
 
-  advanceFrom(itemId) {
+  // lengthMs: see T.advance. Only for a song that plays to its end.
+  advanceFrom(itemId, lengthMs = 0, step = T.advance) {
     return this.transition((pb, now) => {
       let queue = this.queue;
       // The song was removed: carry on from the place in the queue where it was.
       if (!this.itemById(itemId) && this.lastOrder.has(itemId)) {
         queue = T.sortedQueue({ ...this.data.queue, [itemId]: { order: this.lastOrder.get(itemId) } });
       }
-      return T.advance(pb, queue, itemId, now, uid);
+      return step(pb, queue, itemId, now, uid, lengthMs);
     });
   }
 
-  // The song played to its end (in the playback with this `rev`): it repeats if it loops.
-  songEnded(itemId, rev) {
-    return this.transition((pb, now) => T.songEnded(pb, this.queue, itemId, rev, now, uid));
+  // The song plays to its end (in the playback with this `rev`): it repeats if it loops.
+  songEnded(itemId, rev, lengthMs = 0) {
+    if (!this.itemById(itemId)) return this.advanceFrom(itemId, lengthMs); // someone just removed it
+    return this.transition((pb, now) => T.songEnded(pb, this.queue, itemId, rev, now, uid, lengthMs));
   }
 
   setLoop(itemId, loop) {
@@ -391,7 +393,7 @@ export class Room {
 
   async markUnplayable(itemId, reason) {
     if (this.itemById(itemId)) await update(this.r(`queue/${itemId}`), { unplayable: reason || 'unplayable' });
-    await this.advanceFrom(itemId);
+    await this.advanceFrom(itemId, 0, T.skipUnplayable);
   }
 
   setMatch(itemId, ytMatch) {

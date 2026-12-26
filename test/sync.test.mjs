@@ -11,6 +11,15 @@ let timers = [];
 let nextId = 1;
 const real = { setImmediate };
 const add = (fn, ms, every) => { const id = nextId++; timers.push({ id, at: now + Math.max(0, ms || 0), fn, every }); return id; };
+// The YouTube player runs in its own frame. Its timers are marked, because a locked phone
+// treats Jam's own page differently (see `lock`).
+const playerTimer = (fn, ms, every) => { const id = add(fn, ms, every); timers.at(-1).player = true; return id; };
+// A locked iPhone: Jam's page runs only while it plays sound. In silence its timers and its
+// connection stand still; only what the player reports still gets through. With `coarse`, its
+// timers come late as well, on full seconds only.
+let lock = null;
+const silent = () => window.__yt?.getPlayerState() !== 1;
+const asleep = (t) => lock && !t.player && silent();
 const drop = (id) => { timers = timers.filter((t) => t.id !== id); };
 Date.now = () => Math.floor(now);
 globalThis.performance = { now: () => now - START };
@@ -22,8 +31,9 @@ const settle = () => new Promise((r) => real.setImmediate(r));
 async function run(ms) {
   const until = now + ms;
   for (;;) {
-    const t = timers.reduce((a, b) => (!a || b.at < a.at || (b.at === a.at && b.id < a.id) ? b : a), null);
+    const t = timers.filter((x) => !asleep(x)).reduce((a, b) => (!a || b.at < a.at || (b.at === a.at && b.id < a.id) ? b : a), null);
     if (!t || t.at > until) break;
+    if (lock?.coarse && !t.player && t.at % 1000) { t.at += 1000 - (t.at % 1000); continue; }
     now = Math.max(now, t.at);
     if (t.every) t.at = now + t.every; else drop(t.id);
     t.fn();
@@ -53,11 +63,12 @@ const T = await import('../docs/js/timeline.js');
 // ---------------------------------------------------------------- one phone in a Jam
 async function simPhone({ seed, latency, quantize = 0, songs, hidden = false, joinAt = 0, fresh = true, loadMs = 0 }) {
   timers = [];
+  lock = null;
   if (fresh) store.clear();
   Math.random = seeded(seed);
   document.hidden = hidden;
   Object.assign(window, { YT: undefined, __yt: undefined, __ytLatency: latency, __ytQuantize: quantize });
-  (0, eval)(YT_MOCK);
+  new Function('setTimeout', 'setInterval', 'clearTimeout', YT_MOCK)((f, ms) => playerTimer(f, ms), (f, ms) => playerTimer(f, ms, ms), drop);
   if (loadMs) { // a slow connection: the player takes this long to be ready
     const P = window.YT.Player;
     window.YT.Player = class extends P {
@@ -73,8 +84,8 @@ async function simPhone({ seed, latency, quantize = 0, songs, hidden = false, jo
     fillMeta: (id, m) => { const q = room.itemById(id); for (const k of Object.keys(m)) q[k] ??= m[k]; },
     set: (pb) => { if (pb) { room.data.playback = pb; engine.tick(); } },
     change: async (out) => { room.set(T.carryLoops(room.data.playback, out)); return true; },
-    advanceFrom: (id) => room.change(T.advance(room.data.playback, queue, id, now)),
-    songEnded: (id, rev) => room.change(T.songEnded(room.data.playback, queue, id, rev, now)),
+    advanceFrom: (id, lengthMs, step = T.advance) => room.change(step(room.data.playback, queue, id, now, 'me', lengthMs)),
+    songEnded: (id, rev, lengthMs) => room.change(T.songEnded(room.data.playback, queue, id, rev, now, 'me', lengthMs)),
   };
   let engine;
   const mount = { hidden: true, replaceChildren() {} };
@@ -96,6 +107,10 @@ const report = (label, a) => { const m = a.map(Math.abs); console.log(`   ${labe
 
 // ======================================================================= tests
 
+// All parts by default. They take a while, so each can also run alone, side by side:
+// node test/sync.test.mjs starts | locked | loops
+const part = (name) => !process.argv[2] || process.argv[2] === name;
+
 const SONGS = ['LONGLONGLON', 'LONGLONGL0N', 'LONGLONGL1N'];
 const RUNS = 300;
 // [phone, how it behaves, allowed offset in the first song, and in later songs]
@@ -105,7 +120,7 @@ const PHONES = [
   ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 300, 250],
   ['slow phone joining mid-song, player loads slowly', { latency: 900, quantize: 0.25, loadMs: 900, joinAt: 8000 }, 300, 250],
 ];
-for (const [name, opts, firstMax, laterMax] of PHONES) {
+for (const [name, opts, firstMax, laterMax] of part('starts') ? PHONES : []) {
   const off = [[], [], []];
   let seeks = 0;
   for (let seed = 1; seed <= RUNS; seed++) {
@@ -209,7 +224,7 @@ for (const [name, opts, firstMax, laterMax] of PHONES) {
   // two videos in a row that may not be embedded: both are skipped, and the one after them plays
   const p = await simPhone({ seed: 12, latency: 120, songs: ['LONGLONGLON', 'NOEMBED0001', 'NOEMBED0002', 'LONGLONGL0N'] });
   const skipped = [];
-  p.yt.cb.onUnplayable = (id) => { skipped.push(id); p.room.itemById(id).unplayable = 'x'; p.room.advanceFrom(id); };
+  p.yt.cb.onUnplayable = (id) => { skipped.push(id); p.room.itemById(id).unplayable = 'x'; p.room.advanceFrom(id, 0, T.skipUnplayable); };
   await run(4000);
   await p.room.advanceFrom('s0');
   await run(12000);
@@ -240,7 +255,7 @@ for (const [name, opts, firstMax, laterMax] of PHONES) {
   p.engine.destroy();
 }
 // A looping song: every repeat starts like a new song, in sync, also on a locked phone.
-for (const [name, opts, max] of [
+for (const [name, opts, max] of !part('loops') ? [] : [
   ['fast phone', { latency: 120 }, 60],
   ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 250],
   ['screen locked', { latency: 120, hidden: true }, 60],
@@ -264,5 +279,185 @@ for (const [name, opts, max] of [
   }
   const m = report(`repeats, ${name}`, off);
   assert.ok(Math.max(...m) <= max, `${name}: a repeat was off by ${Math.max(...m)} ms`);
+}
+
+// ---------------------------------------------------------------- locked iPhone, song after song
+// `other`: when another phone's change of song reaches this one, relative to the end of the song.
+// null = never (this phone hears nothing from the others).
+async function lockedRun({ seed, latency, coarse, other, off = 0, fresh = true }) {
+  const p = await simPhone({ seed, latency, quantize: 0.25, songs: ['aaaaaaaaaaa', 'dQw4w9WgXcQ', 'bbbbbbbbbbb', 'LONGLONGLON'], fresh });
+  for (const q of p.room.queue) q.durationMs = { aaaaaaaaaaa: 13000, dQw4w9WgXcQ: 30000, bbbbbbbbbbb: 20000, LONGLONGLON: 120000 }[q.ref]; // rounded up, as YouTube states it
+  await run(6000);
+  lock = { coarse };
+  const y = window.__yt;
+  if (off) { y.base = y._now() + off / 1000; y.since = performance.now(); }
+  const out = { off: [], silence: 0, jumps: 0 };
+  let quiet = 0;
+  for (let k = 1; k < 4; k++) {
+    const pb = p.room.data.playback;
+    const end = pb.at + y._dur() * 1000;
+    let told = other === null;
+    let seen = 0; let seeks = 0;
+    for (let guard = 0; guard < 8000 && seen < 5000; guard++) {
+      await run(10);
+      quiet = silent() ? quiet + 10 : 0;
+      out.silence = Math.max(out.silence, quiet);
+      if (!told && now >= end + other && !silent()) {
+        told = true;
+        const cur = p.room.data.playback;
+        if (cur.itemId === `s${k - 1}`) p.room.set({ ...T.advance(cur, p.room.queue, cur.itemId, now, 'other', y._dur() * 1000) });
+      }
+      if (y.videoId === p.room.queue[k].ref && !silent()) { if (!seen) seeks = p.seeks(); seen += 10; }
+    }
+    if (seen < 5000) return { ...out, died: k };
+    out.jumps += p.seeks() - seeks;
+    out.off.push(p.off());
+  }
+  p.engine.destroy();
+  return out;
+}
+if (part('locked')) console.log('  locked iPhone, 3 song changes');
+for (const [name, o] of !part('locked') ? [] : [
+  ['hears nothing from the others', { other: null }],
+  ['another phone changes first', { other: -900 }],
+  ['another phone changes later', { other: 400 }],
+  ['this phone is 0.3 s ahead', { other: null, off: 300 }],
+  ['this phone is 0.3 s behind', { other: 0, off: -300 }],
+  ['timers a second late', { other: null, coarse: true }],
+]) {
+  for (const latency of [120, 500, 900]) {
+    const runs = [];
+    for (let seed = 1; seed <= 60; seed++) runs.push(await lockedRun({ seed, latency, ...o }));
+    const died = runs.filter((r) => r.died).length;
+    const offs = runs.flatMap((r) => r.off.map(Math.abs));
+    const changes = runs.length * 3;
+    console.log(`   ${name}, phone needs ${latency} ms: went silent ${died}/${runs.length}, silence up to ${Math.max(...runs.map((r) => r.silence))} ms, `
+      + `off by ${offs.length ? pct(offs, 0.5) : '-'} ms, at most ${offs.length ? Math.max(...offs) : '-'} ms, corrections ${runs.reduce((a, r) => a + r.jumps, 0)}/${changes}`);
+    if (process.env.PROBE) continue;
+    assert.equal(died, 0, `${name}: the music stops on a locked iPhone`);
+    assert.ok(Math.max(...runs.map((r) => r.silence)) <= latency * 1.2 + 60, `${name}: silence only while the player starts`);
+    // the last case is only for a phone whose browser has no background timers (ticker.js)
+    assert.ok(Math.max(...offs) <= (o.coarse ? 500 : 300), `${name}: together with the others`);
+    if (!o.coarse && !o.off && latency < 900) assert.equal(runs.reduce((a, r) => a + r.jumps, 0), 0, `${name}: starts right, without a correction`);
+  }
+}
+{
+  // locked, and the next video may not be embedded: the one after it follows without a long silence
+  for (let seed = 1; seed <= 40; seed++) {
+    const p = await simPhone({ seed, latency: 500, songs: ['aaaaaaaaaaa', 'NOEMBED0001', 'LONGLONGLON'] });
+    p.yt.cb.onUnplayable = (id) => { p.room.itemById(id).unplayable = 'x'; p.room.advanceFrom(id, 0, T.skipUnplayable); };
+    await run(6000);
+    lock = {};
+    await run(12000);
+    assert.deepEqual([p.room.data.playback.itemId, window.__yt.getPlayerState()], ['s2', 1], 'goes on after a refused video');
+    assert.ok(Math.abs(p.off()) < 350, `in sync after a refused video (${p.off()} ms)`);
+    p.engine.destroy();
+  }
+}
+{
+  // unlocked after a while without a connection: the others count their changes differently,
+  // but are at the same spot. The music must go on untouched.
+  const p = await simPhone({ seed: 21, latency: 500, songs: ['aaaaaaaaaaa', 'LONGLONGLON'] });
+  await run(6000);
+  lock = {};
+  await run(14000);
+  const before = [p.seeks(), window.__yt.calls.length];
+  lock = null;
+  const cur = p.room.data.playback;
+  assert.equal(cur.itemId, 's1');
+  p.room.set({ ...cur, rev: cur.rev + 3, at: cur.at + 40, by: 'other' });
+  await run(5000);
+  assert.deepEqual([p.seeks(), window.__yt.calls.length], before, 'no jump or restart after unlocking');
+  p.room.set(T.seek(p.room.data.playback, 60000, now));
+  await run(3000);
+  assert.ok(Math.abs(p.off()) < 300 && p.seeks() === before[0] + 1, 'a real seek still counts');
+  p.engine.destroy();
+}
+{
+  // the last song is played to its very end, not cut short
+  const p = await simPhone({ seed: 22, latency: 900, songs: ['aaaaaaaaaaa'] });
+  await run(20000);
+  assert.ok(p.room.data.playback.ended);
+  assert.ok(window.__yt.base >= 12, 'to the end');
+  p.engine.destroy();
+}
+// ---------------------------------------------------------------- locked iPhone, a song that loops
+// The last or only song of the queue, or followed by others: a repeat may not leave silence either.
+async function lockedLoop({ seed, latency, other, loop, rest }) {
+  const p = await simPhone({ seed, latency, quantize: 0.25, songs: ['aaaaaaaaaaa', ...rest] }); // 12 s
+  for (const q of p.room.queue) q.durationMs = { aaaaaaaaaaa: 13000, LONGLONGLON: 120000 }[q.ref];
+  p.room.change(T.setLoop(p.room.data.playback, 's0', loop));
+  await run(6000);
+  lock = {};
+  const y = window.__yt;
+  const out = { off: [], silence: 0, jumps: 0, went: [] };
+  const rounds = loop === 'once' ? 1 + rest.length : 3;
+  let quiet = 0;
+  for (let k = 1; k <= rounds; k++) {
+    const pb = p.room.data.playback;
+    const end = pb.at + y._dur() * 1000;
+    let told = other === null;
+    const loads = y.calls.filter((c) => c === 'load').length;
+    const seeks = p.seeks();
+    while (now < end + 5000) {
+      await run(10);
+      quiet = silent() ? quiet + 10 : 0;
+      out.silence = Math.max(out.silence, quiet);
+      if (!told && now >= end + other && !silent()) {
+        told = true;
+        const cur = p.room.data.playback;
+        if (cur.rev === pb.rev) p.room.change(T.songEnded(cur, p.room.queue, 's0', cur.rev, now, 'other', y._dur() * 1000));
+      }
+    }
+    if (silent()) return { ...out, died: k };
+    assert.equal(y.calls.filter((c) => c === 'load').length, loads + 1, 'started once per round');
+    out.jumps += p.seeks() - seeks;
+    out.off.push(p.off());
+    out.went.push(`${p.room.data.playback.itemId}:${p.room.data.playback.round || 0}`);
+  }
+  p.engine.destroy();
+  return out;
+}
+if (part('loops')) console.log('  locked iPhone, looping song');
+for (const [name, o, went] of !part('loops') ? [] : [
+  ['only song, forever', { loop: 'forever', rest: [], other: null }, ['s0:1', 's0:2', 's0:3']],
+  ['forever, others behind it', { loop: 'forever', rest: ['LONGLONGLON'], other: null }, ['s0:1', 's0:2', 's0:3']],
+  ['once, then the next song', { loop: 'once', rest: ['LONGLONGLON'], other: null }, ['s0:1', 's1:0']],
+  ['another phone repeats first', { loop: 'forever', rest: [], other: -900 }, ['s0:1', 's0:2', 's0:3']],
+  ['another phone repeats later', { loop: 'forever', rest: [], other: 400 }, ['s0:1', 's0:2', 's0:3']],
+]) {
+  for (const latency of [120, 500, 900]) {
+    const runs = [];
+    for (let seed = 1; seed <= 40; seed++) runs.push(await lockedLoop({ seed, latency, ...o }));
+    const silence = Math.max(...runs.map((r) => r.silence));
+    const offs = runs.flatMap((r) => r.off.map(Math.abs));
+    console.log(`   ${name}, phone needs ${latency} ms: went silent ${runs.filter((r) => r.died).length}/${runs.length}, silence up to ${silence} ms, off by at most ${Math.max(...offs)} ms, corrections ${runs.reduce((a, r) => a + r.jumps, 0)}`);
+    if (process.env.PROBE) continue;
+    for (const r of runs) assert.deepEqual([r.died, r.went], [undefined, went], name);
+    assert.ok(silence <= latency * 1.2 + 60, `${name}: silence only while the player starts`);
+    assert.ok(Math.max(...offs) <= 300, `${name}: together with the others`);
+    if (latency < 900) assert.equal(runs.reduce((a, r) => a + r.jumps, 0), 0, `${name}: no correction`);
+  }
+}
+if (part('loops')) {
+  // locked during the last song: a recommended one joins the queue late, and still follows without a gap
+  for (const before of [60000, 8000, 3000, 1500]) {
+    for (let seed = 1; seed <= 20; seed++) {
+      const p = await simPhone({ seed, latency: 500, songs: ['LONGLONGLON'] });
+      p.room.queue[0].durationMs = 120000;
+      await run(6000);
+      lock = {};
+      const end = p.room.data.playback.at + 120000;
+      await run(end - before - now);
+      p.room.queue.push({ id: 'rec1', source: 'youtube', ref: 'bbbbbbbbbbb', order: 2, rec: true, durationMs: 20000 });
+      p.engine.tick();
+      let quiet = 0; let longest = 0;
+      while (now < end + 6000) { await run(10); quiet = silent() ? quiet + 10 : 0; longest = Math.max(longest, quiet); }
+      assert.deepEqual([p.room.data.playback.itemId, silent()], ['rec1', false], `added ${before} ms before the end`);
+      assert.ok(longest <= 660 && Math.abs(p.off()) <= 300, `silence ${longest} ms, off ${p.off()} ms`);
+      p.engine.destroy();
+    }
+  }
+  console.log('   recommended song added up to 1.5 s before the end: follows without a gap');
 }
 console.log('sync: all passed');

@@ -96,10 +96,16 @@ export function seek(pb, positionMs, serverNow, by) {
 // Advance past `fromItemId`. Guarded: does nothing if another phone already advanced.
 export const LATE_MS = 2000;
 
-export function advance(pb, queue, fromItemId, serverNow, by) {
+// lengthMs: given when the song plays to its end, its real length. The next song then begins
+// exactly at that end. Every phone works out the same moment by itself, so none has to hear
+// from another one first, and there is no silence in which a locked phone falls asleep.
+export function advance(pb, queue, fromItemId, serverNow, by, lengthMs = 0) {
   if (!pb || pb.itemId !== fromItemId) return null;
   const nxt = nextItem(queue, fromItemId);
   const cur = queue.find((q) => q.id === fromItemId);
+  if (nxt && pb.playing && lengthMs > 0) {
+    return { itemId: nxt.id, playing: true, positionMs: 0, at: pb.at + (lengthMs - (pb.positionMs || 0)), rev: (pb.rev || 0) + 1, ended: false, by };
+  }
   if (nxt && pb.playing && cur?.durationMs) {
     // Nobody had the Jam open when the song ended (e.g. all screens locked while the
     // Spotify apps played on): the next song began when this one ended, not now.
@@ -137,27 +143,37 @@ export function carryLoops(pb, out) {
   return Object.keys(loops).length ? { ...rest, loops } : rest;
 }
 
-// The song played to its end: repeat it if it loops, otherwise go on. A repeat keeps the same
+// The song plays to its end: repeat it if it loops, otherwise go on. A repeat keeps the same
 // itemId, so `rev` tells whether another phone has reported this same end already.
-export function songEnded(pb, queue, itemId, rev, serverNow, by) {
+// lengthMs: see advance(). A repeat, too, begins exactly at the end of the round before it.
+export function songEnded(pb, queue, itemId, rev, serverNow, by, lengthMs = 0) {
   if (!pb || pb.itemId !== itemId || pb.rev !== rev) return null;
   const loop = loopOf(pb, itemId);
   const cur = queue.find((q) => q.id === itemId);
-  if (!loop || !cur || cur.unplayable) return advance(pb, queue, itemId, serverNow, by);
+  if (!loop || !cur || cur.unplayable) return advance(pb, queue, itemId, serverNow, by, lengthMs);
   let at = serverNow + START_LEAD_MS;
   let rounds = 1;
-  if (pb.playing && cur.durationMs) {
-    // As in advance(): nobody had the Jam open, so the song has been repeating since then.
-    const late = serverNow - (pb.at + cur.durationMs - (pb.positionMs || 0));
-    if (late > LATE_MS) {
-      const missed = loop === 'forever' ? Math.floor(late / cur.durationMs) : 0;
+  const length = lengthMs || cur.durationMs;
+  if (pb.playing && length) {
+    const end = pb.at + length - (pb.positionMs || 0);
+    // Without lengthMs, as in advance(): only if nobody had the Jam open when the song ended.
+    if (lengthMs || serverNow - end > LATE_MS) {
+      const missed = loop === 'forever' ? Math.max(0, Math.floor((serverNow - end) / length)) : 0;
       rounds += missed;
-      at = serverNow - late + missed * cur.durationMs;
+      at = end + missed * length;
     }
   }
   // No `by`: Next pressed during the countdown is meant for this song, not for the one before.
   const again = { ...startItem(itemId, serverNow, pb.rev, null), at, round: (pb.round || 0) + rounds, loops: pb.loops };
   return loop === 'once' ? setLoop(again, itemId, null) : again;
+}
+
+// The song turned out to be unplayable. Often it had just been started, so there is silence:
+// the next one follows quickly.
+export const SKIP_LEAD_MS = 300;
+export function skipUnplayable(pb, queue, fromItemId, serverNow, by) {
+  const out = advance(pb, queue, fromItemId, serverNow, by);
+  return out?.playing && out.at > serverNow ? { ...out, at: serverNow + SKIP_LEAD_MS } : out;
 }
 
 export function previous(pb, queue, serverNow, by) {

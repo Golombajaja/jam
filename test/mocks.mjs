@@ -86,7 +86,8 @@ export const YT_MOCK = `
       this._t = setTimeout(() => { this.base = pos; this.since = performance.now(); this._set(S.PLAYING); }, lat);
     }
     cueVideoById(o) { this.calls.push('cue'); this._cue(o.videoId, o.startSeconds); }
-    loadVideoById(o) { this.calls.push('load'); clearTimeout(this._t); this._cue(o.videoId, o.startSeconds); if (!String(o.videoId).startsWith('NOEMBED')) { this.state = S.PAUSED; this._play(); } }
+    loadVideoById(o) { this.calls.push('load'); clearTimeout(this._t); this._cue(o.videoId, o.startSeconds); if (String(o.videoId).startsWith('NOEMBED')) { this.named = o.videoId; return; } // seen with the real player: a load is named at once, a cue only after the error
+      if (!String(o.videoId).startsWith('NOEMBED')) { this.state = S.PAUSED; this._play(); } }
     // Like Chrome on Android: a play() sent during a tap on the page may start sound,
     // because the iframe was given allow="autoplay".
     playVideo() {

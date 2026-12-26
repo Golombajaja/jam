@@ -58,8 +58,12 @@ recommended songs (the default), or the music stops.
 - Looping: `playback` also holds `loops` (`{itemId: "once" | "forever"}`) and `round`, how often the
   current song has repeated. The phone that notices the end of a song restarts it and uses up a
   "once" in one transaction, checked against `rev`, so several phones reporting the same end repeat
-  it once. A repeat starts like a new song. Next always leaves the song and ends its loop.
-- New songs start 1.5 s in the future, so every phone can buffer and starts together.
+  it once. A repeat begins exactly when the round before it ends. Next always leaves the song and ends its loop.
+- A song that follows by itself begins exactly when the previous one ends. Every phone knows that
+  moment in advance and loads the next song just before it, while the old one still plays: a locked
+  iPhone puts the page to sleep as soon as there is no sound. Nothing waits for the network. The
+  price is that the last moments of a song (as long as the phone takes to start one) are cut.
+- Next and "Play now" start 1.5 s in the future, so every phone can buffer and starts together.
 - Clean-up without a server (free on the Spark plan): `activity/<CODE>` holds the server time
   someone last had the Jam open (refreshed on join, when a song is added, and every 6 hours while
   open). Whenever someone starts a Jam, their phone deletes up to 20 Jams unused for more than

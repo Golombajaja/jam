@@ -1740,6 +1740,46 @@ await test('After the queue: finds official videos of similar songs without any 
   await closeAll(a);
 });
 
+await test('Song change by itself: next to no silence, together, and nobody jumps', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'https://youtu.be/aaaaaaaaaaa'); // 12 s
+  await addSong(b, 'https://youtu.be/LONGLONGLON');
+  await waitFor(async () => (await expected(a)) > 6000 && (await expected(b)) > 6000, 'first song well under way', 15000);
+  // B loses its connection before the change, like a phone that hears nothing while locked
+  await b.ctx.setOffline(true);
+  for (const p of [a, b]) {
+    await p.evaluate(() => {
+      const w = window.__watch = { longest: 0, since: null, seeks: null };
+      setInterval(() => {
+        const y = window.__yt; const t = performance.now();
+        if (y.getPlayerState() === 1) w.since = null;
+        else { w.since ??= t; w.longest = Math.max(w.longest, t - w.since); }
+        if (w.seeks === null && y.videoId === 'LONGLONGLON') w.seeks = y.seeks || 0;
+      }, 10);
+    });
+  }
+  await sleep(12000);
+  await b.ctx.setOffline(false);
+  await sleep(4000);
+  const seen = await Promise.all([a, b].map((p) => p.evaluate(() => {
+    const { room, serverNow } = window.__jam; const x = room.data.playback;
+    return { vid: window.__yt.videoId, silence: Math.round(window.__watch.longest), seeks: (window.__yt.seeks || 0) - window.__watch.seeks,
+      off: Math.round(window.__yt._now() * 1000 - (x.positionMs + serverNow() - x.at)) };
+  })));
+  console.log(`   ${JSON.stringify(seen)}`);
+  for (const x of seen) {
+    assert.equal(x.vid, 'LONGLONGLON');
+    assert.ok(x.silence < 500, `silence of ${x.silence} ms`);
+    assert.equal(x.seeks, 0, 'no jump, also not when the connection came back');
+    assert.ok(Math.abs(x.off) < 200, `off by ${x.off} ms`);
+  }
+  noErrors(a);
+  await closeAll(a, b);
+});
+
 await test('Screenshots of every screen (visual check)', async () => {
   const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
   await a.goto(BASE + Q);
