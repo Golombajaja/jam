@@ -155,6 +155,9 @@ export function unwantedVersion(title) {
   return extra.some((x) => versionWords(titleWords(x).words).size > 0);
 }
 
+// "Get Lucky (feat. Pharrell Williams)" → "Get Lucky"
+export const withoutGuests = (title) => String(title || '').replace(GUESTS, ' ').replace(/\s+/g, ' ').trim();
+
 export const titleKey = (title) => [...coreWords(String(title || '').replace(GUESTS, ' '))].join(' ');
 
 // "Daft Punk feat. Pharrell Williams & Nile Rodgers" → ["daft punk", "pharrell williams", "nile rodgers"].
@@ -174,6 +177,10 @@ export function songOf(item) {
   let title = String(item.title || '')
     .replace(/[([][^)\]]*\b(?:official|video|audio|lyrics?|visuali[sz]er|hd|hq|4k|remaster(?:ed)?|mv|m\/v|explicit)\b[^)\]]*[)\]]/gi, ' ')
     .replace(/\s+\|.*$/, '').replace(/\s+/g, ' ').trim();
+  // "BTS (방탄소년단) 'Dynamite' Official MV", "Metallica: Nothing Else Matters"
+  const quoted = /^([^'‘"“]+?)\s+['‘"“](.+?)['’"”](?:\s|$)/.exec(title);
+  if (quoted && !/\s[-–—]\s/.test(title)) return { title: quoted[2], artist: quoted[1].replace(/\s*\([^)]*\)\s*$/, '') };
+  if (channel && normalize(title.split(':')[0]) === normalize(channel) && title.includes(':')) return { title: title.slice(title.indexOf(':') + 1).trim(), artist: channel };
   const m = /^(.+?)\s+[-–—]\s+(.+)$/.exec(title);
   if (!m || (item.source === 'spotify' && channel)) return { title, artist: channel };
   const [, left, right] = m;
@@ -185,12 +192,13 @@ export function songOf(item) {
   return { title: right, artist: left, unsure: !is(left, channel) };
 }
 
-// song: { title, artist, durationMs? }. video as above. Returns a penalty, or null if this isn't
+// song: { title, artist, durationMs? }. video as above; trusted: from a channel known to be the artist's. Returns a penalty, or null if this isn't
 // an official upload of that song in its normal version.
 export function officialUpload(song, video) {
   if (video.embeddable === false || !(video.durationMs >= 75000 && video.durationMs <= 12 * 60000)) return null;
   const off = song.durationMs ? Math.abs(video.durationMs - song.durationMs) : 0;
-  if (off > 45000) return null; // a video may have an intro, but not a different song's length
+  // A video may have an intro, or be the shorter single, but not a different song's length.
+  if (song.durationMs && (video.durationMs > song.durationMs + 90000 || video.durationMs < song.durationMs * 0.55)) return null;
   const names = artistNames(song.artist);
   const want = titleWords(song.title).words;
   if (!want.size) return null;
@@ -201,10 +209,10 @@ export function officialUpload(song, video) {
     if (!sameSet(want, titleWords(label.title).words)) return null;
     return label.artists.some((a) => names.includes(normalize(a))) ? penalty : null;
   }
-  const own = ownChannel(video.channel, names);
+  const own = video.trusted ? song.leadArtist || song.artist : ownChannel(video.channel, names);
   if (!own) return null;
-  if (unwantedVersion(video.title) || /\b(?:teaser|trailer|behind the scenes|making of|live|reaction|snippet|preview|subtitul\w*|legendado|letra)\b/i.test(video.title.replace(GUESTS, ' ')) && !/\blive\b/i.test(song.title)) return null;
   const got = songOf({ title: video.title, artist: own, source: 'youtube' });
+  if (unwantedVersion(got.title) || /\b(?:teaser|trailer|behind the scenes|making of|live|reaction|snippet|preview|subtitul\w*|legendado|letra)\b/i.test(video.title.replace(GUESTS, ' ')) && !/\blive\b/i.test(song.title)) return null;
   const clean = (t) => new Set([...titleWords(normalize(String(t).replace(GUESTS, ' ')).replace(VIDEO_NOISE, ' ')).words]);
   if (!sameSet(clean(song.title), clean(got.title))) return null;
   if (!/\bofficial\b/i.test(video.title)) penalty += 2;

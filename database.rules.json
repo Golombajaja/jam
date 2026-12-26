@@ -57,6 +57,11 @@
           "at": { ".validate": "newData.isNumber()" },
           "rev": { ".validate": "newData.isNumber()" },
           "ended": { ".validate": "newData.isBoolean()" },
+          "round": { ".validate": "newData.isNumber()" },
+          "loops": {
+            ".validate": "newData.hasChildren()",
+            "$item": { ".validate": "newData.isString() && newData.val().matches(/^(once|forever)$/) && $item.length <= 64" }
+          },
           "by": { ".validate": "newData.isString() && newData.val().length <= 128" },
           "$other": { ".validate": false }
         },

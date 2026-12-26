@@ -60,7 +60,7 @@ export class Autoplay {
     const { room } = this;
     const { playback: pb, settings, members } = room.data;
     this.watchRemovals();
-    if (this.gone || !settings?.autoplay || !pb?.itemId || T.loopsForever?.(pb)) { this.since = 0; this.say(''); return; }
+    if (this.gone || !settings?.autoplay || !pb?.itemId || T.loopsForever(pb)) { this.since = 0; this.say(''); return; }
     const heard = this.listening(pb);
     const missing = songsMissing(room.queue, pb.itemId);
     const next = upcoming(room.queue, pb.itemId)[0];

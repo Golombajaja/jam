@@ -1410,9 +1410,9 @@ await test('After the queue: recommended songs go on, one phone looks them up, a
   await b.click('#btn-after');
   await waitFor(async () => (await a.getAttribute('#btn-after', 'aria-checked')) === 'false', 'A sees it is off');
   const cur = (await pb(a)).itemId;
-  const left = await queueOf(a);
-  assert.equal(left[left.length - 1].id, cur, 'nothing waits after the playing song');
+  await waitFor(async () => (await queueOf(a)).pop().id === cur, 'nothing waits after the playing song', 1000);
   await a.screenshot({ path: '/tmp/shots/after-off.png' });
+  await waitFor(async () => (await expected(a)) > 100, 'it has begun'); // Next right before that would count as a double press
   await a.click('#btn-next');
   await waitFor(async () => (await pb(b)).ended === true, 'the queue ends');
   await sleep(3000);
@@ -1516,6 +1516,226 @@ await test('After the queue: with the database rules from before, everything els
   assert.equal((await put(current)).status, 200);
   await a.reload();
   await a.waitForSelector('#after:not([hidden])');
+  noErrors(a);
+  await closeAll(a);
+});
+
+const loopBtn = (p, n) => p.locator('#queue li').nth(n).locator('.loop');
+const loopIs = (p, n, state) => waitFor(async () => (await loopBtn(p, n).getAttribute('data-loop')) === state, `${p.label}: loop of song ${n + 1} is ${state}`);
+
+await test('Loop: shared by every phone; once repeats exactly once, forever until Next', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const c = await phone('C', 'iPhone SE');
+  const all = [a, b, c];
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await joinJam(c, code, 'Cleo');
+  await addSong(a, 'fake:6000');
+  await addSong(a, 'fake:5000');
+  await addSong(a, 'fake:60000');
+  await waitFor(async () => (await order(c)).length === 3, 'queue');
+  const [s1, s2, s3] = await order(a);
+  // every playback change as phone C sees it
+  await c.evaluate(() => { window.__log = []; window.__jam.room.subscribe((d, k) => { if (k === 'playback') window.__log.push({ ...d.playback }); }); });
+  const before = await pb(a);
+  await loopBtn(a, 0).tap();
+  for (const p of all) await loopIs(p, 0, 'once');
+  assert.ok(!(await a.isVisible('#dlg-item')), 'the song menu stays closed');
+  assert.deepEqual([(await pb(b)).rev, (await pb(b)).at], [before.rev, before.at], 'the music is not touched');
+  await loopBtn(b, 1).tap();
+  await loopIs(c, 1, 'once');
+  await loopBtn(c, 1).tap();
+  for (const p of all) await loopIs(p, 1, 'forever');
+  // song 1 plays exactly twice, the button is off during the extra time
+  await waitFor(async () => (await pb(a)).round === 1, 'song 1 repeats', 15000);
+  for (const p of all) await loopIs(p, 0, 'off');
+  await waitFor(async () => (await expected(a)) > 1000, 'the repeat plays');
+  const o = await offsets(all);
+  assert.ok(o.every((x) => Math.abs(x) <= 400), `together after the repeat: ${o}`);
+  // song 2 repeats until someone presses Next
+  await waitFor(async () => { const x = await pb(a); return x.itemId === s2 && x.round === 2; }, 'song 2 repeats twice', 30000);
+  await loopIs(a, 1, 'forever');
+  const starts = await c.evaluate(() => [...new Map(window.__log.filter((x) => x.playing).map((x) => [x.rev, `${x.itemId}:${x.round || 0}`])).values()]);
+  assert.deepEqual(starts, [`${s1}:0`, `${s1}:1`, `${s2}:0`, `${s2}:1`, `${s2}:2`], 'one restart per end, although three phones report it');
+  await b.click('#btn-next'); // during the countdown of the repeat
+  await waitFor(async () => (await pb(c)).itemId === s3, 'Next leaves a looping song');
+  for (const p of all) await loopIs(p, 1, 'off');
+  // three taps lead back to off
+  for (const s of ['once', 'forever', 'off']) { await loopBtn(a, 2).tap(); await loopIs(c, 2, s); }
+  // removing the looping song that plays
+  await a.evaluate((id) => window.__jam.room.playItem(id), s2);
+  await waitFor(async () => (await pb(a)).itemId === s2, 'song 2 again');
+  await loopBtn(a, 1).tap();
+  await loopIs(b, 1, 'once');
+  await b.evaluate((id) => window.__jam.room.removeItem(id), s2);
+  await waitFor(async () => (await pb(a)).itemId === s3, 'the Jam goes on');
+  assert.equal((await pb(a)).loops, undefined, 'nothing left behind');
+  noErrors(...all);
+  await closeAll(...all);
+});
+
+await test('Loop: YouTube and TIDAL songs repeat in the player, last song too', async () => {
+  const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
+  const b = await phone('B', 'Pixel 7', { ytKey: 'test-yt-key', ytSlow: true });
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  const real = (p) => p.evaluate(() => (window.__yt.getPlayerState() === 1 ? window.__yt._now() * 1000 : null));
+  const together = async (what) => {
+    await waitFor(async () => (await expected(a)) > 4000, `${what} plays`, 15000);
+    const o = await offsets([a, b], real);
+    console.log(`   ${what}: ${o} ms`);
+    assert.ok(o.every((x) => Math.abs(x) <= 400), `${what}: ${o}`);
+  };
+  await addSong(a, 'https://youtu.be/aaaaaaaaaaa'); // 12 s, the only song
+  await loopBtn(a, 0).tap();
+  await waitFor(async () => (await pb(b)).round === 1, 'YouTube song repeats', 25000);
+  await together('YouTube repeat');
+  await waitFor(async () => (await pb(b)).ended === true, 'then the queue ends', 20000);
+  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: SONG });
+  await loopBtn(b, 1).tap();
+  await loopIs(a, 1, 'once');
+  await a.evaluate(() => window.__jam.room.seekTo(26000));
+  await waitFor(async () => (await pb(b)).round === 1, 'TIDAL song repeats', 15000);
+  await together('TIDAL repeat');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Loop: the Spotify app is handed the repeats, so they also play while the screen is locked', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await a.click('#btn-spotify');
+  await a.waitForSelector('#view-room:not([hidden])');
+  const S1 = 'SHORT1aaaaaaaaaaaaaaaa';
+  const S2 = 'SHORT2bbbbbbbbbbbbbbbb';
+  await addSong(a, 'fake:60000');
+  await addSong(a, `spotify:track:${S1}`);
+  await addSong(a, `spotify:track:${S2}`);
+  await loopBtn(a, 1).tap();
+  await loopIs(a, 1, 'once');
+  await a.click('#btn-next');
+  await waitFor(() => a.sp.player.playing && a.sp.player.trackId === S1, 'Spotify plays', 10000);
+  assert.deepEqual(a.sp.player.uris, [S1, S1, S2]);
+  // awake: the repeat is one repeat, lined up with the shared timeline
+  await waitFor(async () => (await pb(a)).round === 1, 'repeats', 15000);
+  await sleep(5000);
+  const off = Math.round(a.sp.pos() - (await expected(a)));
+  assert.ok(a.sp.player.trackId === S1 && Math.abs(off) < 500, `in sync: ${off} ms`);
+  // locked during the repeat
+  const [ctx, sp] = [a.ctx, a.sp];
+  await a.close();
+  await sleep(7000);
+  sp.normalize();
+  assert.equal(sp.player.trackId, S2, 'then Spotify goes on by itself');
+  const a2 = await ctx.newPage();
+  await a2.goto(`${BASE}${Q}&r=${code}`);
+  await a2.waitForSelector('#view-room:not([hidden])');
+  const ids = await order(a2);
+  await waitFor(async () => (await pb(a2)).itemId === ids[2], 'Jam catches up');
+  await ctx.close();
+});
+
+await test('Loop button and drag handle are easy to tap on a small phone', async () => {
+  const a = await phone('A', 'iPhone SE');
+  await a.setViewportSize({ width: 320, height: 568 });
+  await startJam(a, 'Ana');
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'fake', ref: 'fake:90000', title: 'A song with a rather long title', artist: 'Some Artist' }));
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'fake', ref: 'fake:91000', title: 'Another song with a long title', artist: 'Some Artist' }));
+  await waitFor(async () => (await order(a)).length === 2, 'queue');
+  for (const n of [0, 1]) {
+    const li = a.locator('#queue li').nth(n);
+    const [row, text, loop, handle] = await Promise.all([li, li.locator('.qtext'), li.locator('.loop'), li.locator('.handle')].map((x) => x.boundingBox()));
+    for (const r of [loop, handle]) assert.ok(r.width >= 44 && r.height >= 44, JSON.stringify(r));
+    assert.ok(loop.x + loop.width <= handle.x, 'they do not overlap');
+    assert.ok(text.x + text.width <= loop.x + 0.5 && handle.x + handle.width <= 320, 'nothing sticks out');
+    assert.ok(text.width >= 90, `room for the title: ${text.width}`);
+    assert.ok(row.width <= 320);
+  }
+  assert.ok(await a.evaluate(() => document.documentElement.scrollWidth <= 320), 'no sideways scrolling');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Loop before the new rules are published: explained, everything else works', async () => {
+  const rules = JSON.parse(fs.readFileSync('database.rules.json'));
+  const old = rules.rules.rooms.$code.playback;
+  delete old.loops; delete old.round;
+  const setRules = async (body) => {
+    const put = await fetch('http://127.0.0.1:9000/.settings/rules.json?ns=demo-noloop-default-rtdb', { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body });
+    assert.equal(put.status, 200);
+  };
+  await setRules(JSON.stringify(rules));
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  for (const p of [a, b]) {
+    await p.route('**/jam/js/backend.js', async (r) => {
+      const res = await r.fetch();
+      await r.fulfill({ response: res, body: (await res.text()).replace('demo-jam-default-rtdb', 'demo-noloop-default-rtdb') });
+    });
+  }
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'fake:6000');
+  await addSong(a, 'fake:60000');
+  await waitFor(async () => (await order(b)).length === 2, 'queue');
+  await loopBtn(a, 0).tap();
+  await waitFor(async () => /publish its new database rules/.test(await a.textContent('#toast')), 'explained');
+  await loopIs(a, 0, 'off');
+  const [, second] = await order(a);
+  await waitFor(async () => (await pb(b)).itemId === second, 'the queue goes on by itself', 15000);
+  await b.click('#btn-play');
+  await waitFor(async () => (await pb(a)).playing === false, 'pause works');
+  // published while the Jam is open: works at once, without reloading
+  await setRules(fs.readFileSync('database.rules.json'));
+  await loopBtn(a, 1).tap();
+  await loopIs(b, 1, 'once');
+  await closeAll(a, b);
+});
+
+await test('After the queue: finds official videos of similar songs without any YouTube search', async () => {
+  const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
+  await a.ctx.addInitScript(() => { window.__findSongs = null; }); // the real thing, with stand-ins for the services
+  const asked = [];
+  const cors = { 'Access-Control-Allow-Origin': '*' };
+  const json = (r, body) => r.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify(body) });
+  const id = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+  const SIMILAR = [['Wham!', 'Last Christmas', 90], ['Rick Astley', 'Together Forever', 80], ['a-ha', 'Take On Me (Live)', 70], ['a-ha', 'Take On Me', 60], ['Toto', 'Africa', 50]];
+  await a.ctx.route('https://labs.api.listenbrainz.org/**', (r) => {
+    const u = new URL(r.request().url());
+    asked.push(decodeURIComponent(u.search));
+    if (u.pathname.startsWith('/recording-search')) return json(r, [{ recording_name: 'Never Gonna Give You Up', artist_credit_name: 'Rick Astley', recording_mbid: id(0) }, { recording_name: 'Never Gonna Give You Up (Karaoke)', artist_credit_name: 'KPH', recording_mbid: id(9) }]);
+    assert.deepEqual(u.searchParams.getAll('recording_mbids'), [id(0)], 'only the right recording');
+    return json(r, SIMILAR.map(([artist_credit_name, recording_name, score], i) => ({ artist_credit_name, recording_name, score, recording_mbid: id(i + 1), reference_mbid: id(0) })));
+  });
+  await a.ctx.route('https://api.listenbrainz.org/**', (r) => {
+    if (r.request().url().includes('lb-radio')) return json(r, {});
+    return json(r, Object.fromEntries(SIMILAR.map(([name, title], i) => [id(i + 1), { recording: { name: title, length: 225000 }, artist: { name, artists: [{ name, artist_mbid: id(i + 1), rels: name === 'Toto' ? {} : { youtube: `https://www.youtube.com/channel/UC${String(i + 1).repeat(22)}` } }] } }])));
+  });
+  const V = {
+    aaaaaaaaaaa: ['a-ha', 'a-ha - Take On Me (Official Video) [4K]', 'PT3M45S', 4], liveliveliv: ['a-ha', 'a-ha - Take On Me (Live 2020)', 'PT3M45S', 4],
+    bbbbbbbbbbb: ['Toto', 'Toto - Africa (Official HD Video)', 'PT4M35S', 5], teaserrrrrr: ['Wham!', 'Wham! - Last Christmas (Teaser)', 'PT20S', 1],
+  };
+  const calls = [];
+  await a.ctx.route('https://www.googleapis.com/youtube/v3/**', (r) => {
+    const u = new URL(r.request().url());
+    const what = u.pathname.split('/').pop();
+    calls.push(what);
+    if (what === 'channels') return json(r, { items: u.searchParams.get('forHandle') === 'toto' ? [{ id: `UC${'5'.repeat(22)}`, snippet: { title: 'TOTO' }, statistics: { subscriberCount: '900000' } }] : [] });
+    if (what === 'playlistItems') {
+      const n = Number(u.searchParams.get('playlistId')[2]);
+      return json(r, { items: Object.entries(V).filter(([, v]) => v[3] === n).map(([videoId, v]) => ({ snippet: { title: v[1], channelTitle: v[0], resourceId: { videoId } } })) });
+    }
+    if (what === 'videos') return json(r, { items: u.searchParams.get('id').split(',').filter((x) => V[x]).map((x) => ({ id: x, snippet: { title: V[x][1], channelTitle: V[x][0], description: '' }, contentDetails: { duration: V[x][2] }, status: { embeddable: true }, statistics: { viewCount: '5' } })) });
+    return json(r, { items: [] });
+  });
+  await startJam(a, 'Ana');
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'youtube', ref: 'LONGLONGLON', title: 'Rick Astley - Never Gonna Give You Up (Official Video)', artist: 'Rick Astley', durationMs: 120000 }));
+  await waitFor(async () => (await recs(a)).length === 2, 'two songs', 15000);
+  assert.deepEqual((await recs(a)).map((q) => `${q.artist}: ${q.title} ${q.ref}`).sort(), ['Toto: Africa bbbbbbbbbbb', 'a-ha: Take On Me aaaaaaaaaaa']);
+  assert.ok(!calls.includes('search'), 'none of the few searches was used');
+  assert.ok(!asked.join().includes('Ana'), 'no names of people are sent');
+  await a.screenshot({ path: '/tmp/shots/after-real.png' });
   noErrors(a);
   await closeAll(a);
 });

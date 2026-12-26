@@ -173,7 +173,7 @@ async function askTidal(ref) {
 
 export async function videoDetails(ids) {
   if (!ids.length) return [];
-  const r = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'snippet,contentDetails,status', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
+  const r = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'snippet,contentDetails,status,statistics', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
   if (!r.ok) throw new Error(`YouTube details failed (${r.status})`);
   return ((await r.json()).items || []).map((v) => ({
     id: v.id,
@@ -183,6 +183,7 @@ export async function videoDetails(ids) {
     durationMs: parseIsoDuration(v.contentDetails.duration),
     restriction: v.contentDetails.regionRestriction,
     embeddable: v.status?.embeddable,
+    views: Number(v.statistics?.viewCount || 0),
   }));
 }
 

@@ -99,7 +99,8 @@ export class SpotifySource {
   }
 
   async syncInner(item, expectedMsAtCall, playing, rev) {
-    const changed = !this.item || this.item.id !== item.id;
+    // A repeat of a looping song (a new round) starts like any new song.
+    const changed = !this.item || this.item.id !== item.id || this.item.round !== item.round;
     if (changed) { this.item = item; this.lastCommand = 0; this.lastPoll = 0; }
     const stops = this.stops;
     const t0 = performance.now();

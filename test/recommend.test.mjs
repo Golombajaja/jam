@@ -36,6 +36,10 @@ assert.deepEqual(song('Virtual Insanity', 'Jamiroquai - Topic'), ['Virtual Insan
 assert.deepEqual(song('Get Lucky – Daft Punk', undefined, 'tidal'), ['Get Lucky', 'Daft Punk']);
 assert.deepEqual(song('Jamiroquai - Little L (Official Video)', 'JamiroquaiVEVO'), ['Little L', 'Jamiroquai']);
 assert.deepEqual(song('Heroes - 2017 Remaster', 'David Bowie', 'spotify'), ['Heroes - 2017 Remaster', 'David Bowie']);
+assert.deepEqual(song("BTS (방탄소년단) 'Dynamite' Official MV", 'HYBE LABELS'), ['Dynamite', 'BTS']);
+assert.deepEqual(song('Metallica: Nothing Else Matters (Official Music Video)', 'Metallica'), ['Nothing Else Matters', 'Metallica']);
+assert.deepEqual(song("Guns N' Roses - Sweet Child O' Mine (Official Music Video)", 'Guns N Roses'), ["Sweet Child O' Mine", "Guns N' Roses"]);
+assert.deepEqual(song("Don't Stop Me Now", 'Queen - Topic'), ["Don't Stop Me Now", 'Queen']);
 
 // versions nobody asked for
 for (const t of ['Hello (Live)', 'Hello - Radio Edit', 'Hello (Kygo Remix)', 'Hello [Karaoke Version]', 'Hello - Live at Wembley']) assert.ok(unwantedVersion(t), t);
@@ -72,4 +76,5 @@ assert.equal(officialUpload(vi, v('Jamiroquai - Virtual Insanity (Official Video
 assert.equal(officialUpload({ ...vi, durationMs: 100000 }, v('Jamiroquai - Virtual Insanity (Official Video)', 'JamiroquaiVEVO')), null, 'another length');
 assert.notEqual(officialUpload(vi, v('Virtual Insanity', 'Jamiroquai - Topic', 340, 'Provided to YouTube by Sony\n\nVirtual Insanity · Jamiroquai\n\nTravelling Without Moving')), null);
 assert.equal(officialUpload(vi, v('Virtual Insanity (Karaoke Version)', 'KPH - Topic', 340, 'Provided to YouTube by X\n\nVirtual Insanity (Karaoke Version) · KPH\n\nHits')), null);
+assert.notEqual(officialUpload({ title: 'Take On Me', artist: 'a-ha' }, v('a-ha - Take On Me (Official Video) [4K]', 'a-ha')), null, 'a title with a word like "take"');
 console.log('recommend: all tests passed');

@@ -142,9 +142,10 @@ export class SpotifyMock {
     while (pos >= SpotifyMock.dur(p.trackId)) {
       pos -= SpotifyMock.dur(p.trackId);
       const list = p.uris || [p.trackId];
-      const i = list.indexOf(p.trackId);
+      const i = p.index ?? list.indexOf(p.trackId); // the same song may be in the list several times
       if (i < 0 || i + 1 >= list.length) { this.player = { ...p, playing: false, base: SpotifyMock.dur(p.trackId), since: Date.now() }; return; }
       p.trackId = list[i + 1];
+      p.index = i + 1;
       p.base = pos; p.since = Date.now(); pos = p.base;
     }
   }

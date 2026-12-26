@@ -236,7 +236,7 @@ export class Room {
   // Runs a timeline transition atomically, so two phones pressing at once stay consistent.
   async transition(fn) {
     const res = await runTransaction(this.r('playback'), (pb) => {
-      const out = fn(pb, serverNow());
+      const out = T.carryLoops(pb, fn(pb, serverNow()));
       return out === null ? undefined : out;
     });
     return res.committed;
@@ -276,21 +276,18 @@ export class Room {
     }
   }
 
+  // Switched off, recommended songs that haven't played yet leave the queue in the same moment.
   async setAutoplay(autoplay) {
-    await set(this.r('settings'), { autoplay, since: serverNow() });
-    if (!autoplay) await this.dropRecommended();
+    const waiting = autoplay ? [] : upcoming(this.queue, this.data.playback?.itemId).filter((q) => q.rec);
+    await update(this.r(), {
+      settings: { autoplay, since: serverNow() },
+      ...Object.fromEntries(waiting.map((q) => [`queue/${q.id}`, null])),
+    });
   }
 
   // Someone is still listening: count the recommended songs from here again.
   keepRecommending() {
     return this.setAutoplay(true);
-  }
-
-  // Recommended songs that haven't played yet leave the queue.
-  async dropRecommended() {
-    const pb = this.data.playback;
-    const waiting = upcoming(this.queue, pb?.itemId).filter((q) => q.rec);
-    if (waiting.length) await update(this.r('queue'), Object.fromEntries(waiting.map((q) => [q.id, null])));
   }
 
   // Adds a recommended song after `lastId`. Every phone uses the same key for that place, so
@@ -340,6 +337,7 @@ export class Room {
   async removeItem(id) {
     if (this.data.playback?.itemId === id) await this.advanceFrom(id);
     await remove(this.r(`queue/${id}`));
+    if (T.loopOf(this.data.playback, id)) await this.setLoop(id, null);
   }
 
   playItem(id) {
@@ -380,6 +378,15 @@ export class Room {
       }
       return T.advance(pb, queue, itemId, now, uid);
     });
+  }
+
+  // The song played to its end (in the playback with this `rev`): it repeats if it loops.
+  songEnded(itemId, rev) {
+    return this.transition((pb, now) => T.songEnded(pb, this.queue, itemId, rev, now, uid));
+  }
+
+  setLoop(itemId, loop) {
+    return this.transition((pb) => T.setLoop(pb, itemId, loop));
   }
 
   async markUnplayable(itemId, reason) {

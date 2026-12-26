@@ -308,7 +308,8 @@ export class YouTubeSource {
       if (Date.now() >= (this.retryAt || 0)) this.load(item.ref);
       return;
     }
-    if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref) {
+    // A repeat of a looping song (a new round) starts like any new song.
+    if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref || this.item.round !== item.round) {
       const wasPlaying = !!this.item && this.isAudible();
       this.item = item;
       this.resetItem();
