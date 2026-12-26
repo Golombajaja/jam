@@ -68,6 +68,10 @@ export function startItem(itemId, serverNow, prevRev = 0, by = null) {
   return { itemId, playing: true, positionMs: 0, at: serverNow + START_LEAD_MS, rev: prevRev + 1, ended: false, by };
 }
 
+export function justStartedBySomeoneElse(pb, serverNow, me) {
+  return !!pb.playing && !pb.positionMs && serverNow < pb.at && !!pb.by && pb.by !== me;
+}
+
 export function play(pb, serverNow, by) {
   if (!pb || !pb.itemId || pb.playing) return null;
   return { ...pb, playing: true, at: serverNow + 300, ended: false, rev: (pb.rev || 0) + 1, by };

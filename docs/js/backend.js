@@ -305,8 +305,11 @@ export class Room {
   }
 
   next() {
-    const id = this.data.playback?.itemId;
-    return id ? this.advanceFrom(id) : Promise.resolve(false);
+    const pb = this.data.playback;
+    // Two people often press Next for the same song a moment apart. If someone else's press has
+    // just brought up a new song that hasn't even begun, this press was meant for the old one.
+    if (pb && T.justStartedBySomeoneElse(pb, serverNow(), uid)) return Promise.resolve(false);
+    return pb?.itemId ? this.advanceFrom(pb.itemId) : Promise.resolve(false);
   }
 
   prev() {

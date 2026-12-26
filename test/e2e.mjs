@@ -303,6 +303,18 @@ await test('Two phones pressing Next at the same moment skip only one song', asy
   await sleep(1500);
   assert.equal((await pb(a)).itemId, q[1], 'only one skip');
   assert.equal((await pb(b)).itemId, q[1]);
+  // half a second apart is still "the same moment" for two people
+  await a.click('#btn-prev'); // back to the first song (or its start)
+  await waitFor(async () => (await pb(b)).itemId === q[0] && (await expected(b)) > 300, 'first song again');
+  await a.click('#btn-next');
+  await waitFor(async () => (await pb(b)).itemId === q[1], 'B sees the skip');
+  await b.click('#btn-next');
+  await sleep(500);
+  assert.equal((await pb(b)).itemId, q[1], 'still only one skip');
+  // once the song plays, or for the same person, Next skips as usual
+  await waitFor(async () => (await expected(b)) > 100, 'second song plays');
+  await b.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId === q[2], 'skipped');
   noErrors(a, b);
   await closeAll(a, b);
 });
