@@ -66,6 +66,7 @@ export class SpotifySource {
     this.cb = { onStatus, onMeta };
     this.item = null;
     this.weArePlaying = false;
+    this.stops = 0; // counts stop(), to notice one that came during a command
     this.lastCommand = 0;
     this.lastPoll = 0;
     this.busy = false;
@@ -100,6 +101,7 @@ export class SpotifySource {
   async syncInner(item, expectedMsAtCall, playing, rev) {
     const changed = !this.item || this.item.id !== item.id;
     if (changed) { this.item = item; this.lastCommand = 0; this.lastPoll = 0; }
+    const stops = this.stops;
     const t0 = performance.now();
     const expectedNow = () => expectedMsAtCall + (playing ? performance.now() - t0 : 0);
 
@@ -125,6 +127,7 @@ export class SpotifySource {
       const sent = performance.now();
       const st = await spotifyFetch('/me/player');
       const rtt = performance.now() - sent;
+      if (stops !== this.stops) return; // the Jam went on to another service meanwhile
       if (st?.item?.id === item.ref && st.is_playing && Math.abs(st.progress_ms + rtt / 2 - expectedNow()) < 2500) {
         this.weArePlaying = true;
         this.lastRev = rev;
@@ -159,6 +162,8 @@ export class SpotifySource {
     const sent = performance.now();
     const st = await spotifyFetch('/me/player');
     const rtt = performance.now() - sent;
+    if (stops !== this.stops) return;
+    this.setStatus(null); // it answers again, after a "not responding"
     if (!st || !st.item) { this.weArePlaying = false; return; }
     if (st.is_playing && item.next?.[0] === st.item.id && item.durationMs && expectedNow() > item.durationMs - 5000) {
       return; // Spotify already went on to the next song; the shared timeline follows in a moment
@@ -180,6 +185,7 @@ export class SpotifySource {
   }
 
   async start(item, positionMs) {
+    const stops = this.stops;
     const uris = [item.ref, ...(item.next || [])].map((r) => `spotify:track:${r}`);
     const body = JSON.stringify({ uris, position_ms: Math.round(positionMs) });
     try {
@@ -197,6 +203,11 @@ export class SpotifySource {
       }
       this.deviceId = pick.id;
       await spotifyFetch(`/me/player/play?device_id=${pick.id}`, { method: 'PUT', body });
+    }
+    if (stops !== this.stops) {
+      // The Jam went on to another service while Spotify was still starting: take it back.
+      await spotifyFetch('/me/player/pause', { method: 'PUT' }).catch(() => {});
+      return;
     }
     this.startCheck = true;
     this.weArePlaying = true;
@@ -226,6 +237,7 @@ export class SpotifySource {
     if (this.weArePlaying) {
       spotifyFetch('/me/player/pause', { method: 'PUT' }).catch(() => {});
     }
+    this.stops++;
     this.weArePlaying = false;
     this.item = null;
     this.setStatus(null);

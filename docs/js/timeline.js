@@ -24,7 +24,7 @@ export function sortedQueue(queueObj) {
 export function nextItem(queue, currentId) {
   if (!queue.length) return null;
   const i = queue.findIndex((q) => q.id === currentId);
-  if (i < 0) return queue[0];
+  if (i < 0) return queue.find((q) => !q.unplayable) || null;
   for (let j = i + 1; j < queue.length; j++) if (!queue[j].unplayable) return queue[j];
   return null;
 }

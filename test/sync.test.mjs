@@ -1,0 +1,215 @@
+// Song-start sync on simulated phones, in virtual time: the app's real Engine and
+// YouTubeSource drive the YouTube stand-in from mocks.mjs through many songs in seconds.
+// What is measured is where the sound really is, not the phone's coarse position clock.
+import assert from 'node:assert/strict';
+import { YT_MOCK } from './mocks.mjs';
+
+// ---------------------------------------------------------------- virtual clock & random numbers
+let now = 1_800_000_000_000;
+const START = now;
+let timers = [];
+let nextId = 1;
+const real = { setImmediate };
+const add = (fn, ms, every) => { const id = nextId++; timers.push({ id, at: now + Math.max(0, ms || 0), fn, every }); return id; };
+const drop = (id) => { timers = timers.filter((t) => t.id !== id); };
+Date.now = () => Math.floor(now);
+globalThis.performance = { now: () => now - START };
+globalThis.setTimeout = (fn, ms) => add(fn, ms);
+globalThis.setInterval = (fn, ms) => add(fn, ms, Math.max(1, ms));
+globalThis.clearTimeout = drop;
+globalThis.clearInterval = drop;
+const settle = () => new Promise((r) => real.setImmediate(r));
+async function run(ms) {
+  const until = now + ms;
+  for (;;) {
+    const t = timers.reduce((a, b) => (!a || b.at < a.at || (b.at === a.at && b.id < a.id) ? b : a), null);
+    if (!t || t.at > until) break;
+    now = Math.max(now, t.at);
+    if (t.every) t.at = now + t.every; else drop(t.id);
+    t.fn();
+    await settle();
+  }
+  now = until;
+}
+function seeded(seed) { // mulberry32
+  let a = seed >>> 0;
+  return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+// ---------------------------------------------------------------- just enough browser
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+globalThis.sessionStorage = globalThis.localStorage;
+globalThis.location = { origin: 'http://x', search: '', pathname: '/' };
+const element = () => ({ style: {}, attrs: {}, addEventListener() {}, replaceWith() {}, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k] ?? this[k]; } });
+globalThis.document = { hidden: false, createElement: element, getElementById: () => element(), head: { appendChild() {} } };
+globalThis.window = globalThis;
+window.addEventListener = () => {};
+
+const { Engine } = await import('../docs/js/engine.js');
+const { YouTubeSource } = await import('../docs/js/sources/youtube.js');
+const T = await import('../docs/js/timeline.js');
+
+// ---------------------------------------------------------------- one phone in a Jam
+async function simPhone({ seed, latency, quantize = 0, songs, hidden = false, joinAt = 0, fresh = true, loadMs = 0 }) {
+  timers = [];
+  if (fresh) store.clear();
+  Math.random = seeded(seed);
+  document.hidden = hidden;
+  Object.assign(window, { YT: undefined, __yt: undefined, __ytLatency: latency, __ytQuantize: quantize });
+  (0, eval)(YT_MOCK);
+  if (loadMs) { // a slow connection: the player takes this long to be ready
+    const P = window.YT.Player;
+    window.YT.Player = class extends P {
+      constructor(el, o) { super(el, { ...o, events: { ...o.events, onReady: (e) => setTimeout(() => o.events.onReady(e), loadMs) } }); }
+    };
+  }
+  await run(Math.random() * 500); // the app's own ticks are not in step with the song
+  const queue = songs.map((ref, i) => ({ id: `s${i}`, source: 'youtube', ref, order: i + 1 }));
+  const room = {
+    queue,
+    data: { playback: { ...T.startItem('s0', now, 0), at: now + T.START_LEAD_MS - joinAt } },
+    itemById: (id) => queue.find((q) => q.id === id) || null,
+    fillMeta: (id, m) => { const q = room.itemById(id); for (const k of Object.keys(m)) q[k] ??= m[k]; },
+    set: (pb) => { if (pb) { room.data.playback = pb; engine.tick(); } },
+    advanceFrom: async (id) => { room.set(T.advance(room.data.playback, queue, id, now)); return true; },
+  };
+  let engine;
+  const mount = { hidden: true, replaceChildren() {} };
+  const yt = new YouTubeSource({ mount, onEnded: (id) => engine.ended(id), onMeta: (id, m) => room.fillMeta(id, m), onUnplayable() {}, onStatus() {}, onReady: () => engine.tick() });
+  engine = new Engine(room, { youtube: yt }, { onStatus() {} });
+  const p = {
+    room, engine, yt,
+    expected: () => T.expectedPosition(room.data.playback, now),
+    off: () => Math.round(window.__yt._now() * 1000 - p.expected()),
+    seeks: () => window.__yt.seeks || 0,
+    lead: () => Math.round(yt.lead),
+  };
+  engine.tick();
+  await settle();
+  return p;
+}
+const pct = (a, q) => [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * q))];
+const report = (label, a) => { const m = a.map(Math.abs); console.log(`   ${label}: median ${pct(m, 0.5)} ms, 95% within ${pct(m, 0.95)} ms, worst ${Math.max(...m)} ms (${a.length} runs)`); return m; };
+
+// ======================================================================= tests
+
+const SONGS = ['LONGLONGLON', 'LONGLONGL0N', 'LONGLONGL1N'];
+const RUNS = 300;
+// [phone, how it behaves, allowed offset in the first song, and in later songs]
+const PHONES = [
+  ['fast phone', { latency: 120 }, 60, 60],
+  ['medium phone, coarse clock', { latency: 500, quantize: 0.25 }, 300, 250],
+  ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 330, 250],
+  ['slow phone joining mid-song, player loads slowly', { latency: 900, quantize: 0.25, loadMs: 900, joinAt: 8000 }, 330, 250],
+];
+for (const [name, opts, firstMax, laterMax] of PHONES) {
+  const off = [[], [], []];
+  let seeks = 0;
+  for (let seed = 1; seed <= RUNS; seed++) {
+    const p = await simPhone({ seed, songs: SONGS, ...opts });
+    for (let k = 0; k < SONGS.length; k++) {
+      await run(6500);
+      off[k].push(p.off());
+      const before = p.seeks();
+      await run(4000);
+      seeks += p.seeks() - before;
+      await p.room.advanceFrom(`s${k}`);
+    }
+    assert.ok(!window.__yt.calls.some((c) => c.startsWith('rate:')), 'speed never changed');
+    p.engine.destroy();
+  }
+  console.log(`  ${name}`);
+  const [first, ...later] = off.map((a, k) => report(`song ${k + 1}`, a));
+  assert.ok(Math.max(...first) <= firstMax, `${name}: first song off by up to ${Math.max(...first)} ms`);
+  assert.ok(Math.max(...later.flat()) <= laterMax, `${name}: later song off by up to ${Math.max(...later.flat())} ms`);
+  assert.equal(seeks, 0, `${name}: no seeking once a song has settled`);
+}
+
+{
+  // the player loads slowly: the time that took must not be learned as this phone's start delay
+  const p = await simPhone({ seed: 5, latency: 120, loadMs: 1000, joinAt: 8000, songs: SONGS });
+  await run(6000);
+  assert.ok(p.lead() < 250, `learned ${p.lead()} ms for a phone that needs about 120 ms`);
+  p.engine.destroy();
+}
+{
+  // 5 s apart in the middle of a song is left alone, 31 s is pulled back
+  const p = await simPhone({ seed: 6, latency: 300, songs: SONGS, joinAt: 40000 });
+  await run(8000);
+  const y = window.__yt;
+  const shift = (s) => { y.base = y._now() - s; y.since = performance.now(); };
+  const before = p.seeks();
+  shift(5);
+  await run(10000);
+  assert.equal(p.seeks(), before, '5 s apart: untouched');
+  shift(26.5);
+  await run(6000);
+  assert.ok(Math.abs(p.off()) < 300 && p.seeks() === before + 1, `31 s apart: one seek, now ${p.off()} ms`);
+  p.engine.destroy();
+}
+{
+  // this phone's video ended early, then someone goes back in the song: it plays again
+  const p = await simPhone({ seed: 7, latency: 120, songs: ['dQw4w9WgXcQ'] }); // 30 s
+  await run(10000);
+  const y = window.__yt;
+  y.base = 29.5; y.since = performance.now(); // ran ahead by about 20 s
+  await run(1500);
+  assert.equal(y.getPlayerState(), 0, 'ended here');
+  assert.equal(p.room.data.playback.itemId, 's0', 'the Jam does not skip because of one phone');
+  p.room.set(T.seek(p.room.data.playback, 5000, now));
+  await run(3000);
+  assert.equal(y.getPlayerState(), 1, 'plays again after going back');
+  assert.ok(Math.abs(p.off()) < 300, `at the right spot (${p.off()} ms)`);
+  p.engine.destroy();
+}
+{
+  // a tap while the video is buffering must not make it buffer again
+  const p = await simPhone({ seed: 8, latency: 900, songs: SONGS, joinAt: 20000 });
+  await run(300);
+  const before = p.seeks();
+  for (let i = 0; i < 5; i++) { p.engine.kick(); await run(50); }
+  assert.equal(p.seeks(), before, 'taps while buffering do nothing');
+  p.engine.destroy();
+}
+{
+  // the previous song's title and length are not written to the next song
+  const p = await simPhone({ seed: 9, latency: 120, songs: ['aaaaaaaaaaa', 'LONGLONGLON'] });
+  await run(4000);
+  await p.room.advanceFrom('s0');
+  window.__yt.ev.onStateChange({ data: 1 }); // the old video reports "playing" once more
+  await run(4000);
+  assert.equal(p.room.queue[1].durationMs, 120000, 'length of its own video');
+  p.engine.destroy();
+}
+{
+  // a player problem on one phone is retried there, and does not skip the song for everyone
+  const p = await simPhone({ seed: 10, latency: 120, songs: SONGS });
+  let skipped = 0; const status = [];
+  p.yt.cb.onUnplayable = () => { skipped++; };
+  p.yt.cb.onStatus = (s) => status.push(s?.kind || null);
+  await run(4000);
+  window.__yt.ev.onError({ data: 5 });
+  await run(3000);
+  assert.equal(window.__yt.calls.filter((c) => c === 'load').length, 1, 'loaded once more');
+  assert.equal(window.__yt.getPlayerState(), 1);
+  window.__yt.ev.onError({ data: 5 });
+  await run(3000);
+  assert.deepEqual([skipped, status.at(-1)], [0, 'yt-error'], 'explained, not skipped');
+  await p.room.advanceFrom('s0');
+  await run(3000);
+  assert.deepEqual([status.at(-1), window.__yt.getPlayerState()], [null, 1], 'the next song plays');
+  window.__yt.ev.onError({ data: 150 });
+  assert.equal(skipped, 1, 'a video that may not be embedded is skipped for everyone');
+  p.engine.destroy();
+}
+{
+  // the playing song disappeared from the queue: the Jam moves on instead of waiting forever
+  const p = await simPhone({ seed: 11, latency: 120, songs: SONGS });
+  await run(3000);
+  p.room.queue.splice(0, 1);
+  await run(4000);
+  assert.equal(p.room.data.playback.itemId, 's1');
+  p.engine.destroy();
+}
+console.log('sync: all passed');

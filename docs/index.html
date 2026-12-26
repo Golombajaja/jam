@@ -22,6 +22,11 @@
 <body>
 <main id="app">
 
+  <section id="view-loading" class="view center">
+    <img class="logo" src="icons/icon-192.png" alt="" width="88" height="88">
+    <p id="loading-text" class="tagline">Connecting…</p>
+  </section>
+
   <section id="view-home" class="view center" hidden>
     <img class="logo" src="icons/icon-192.png" alt="" width="88" height="88">
     <h1>Jam</h1>
@@ -185,8 +190,16 @@
     <button class="btn link close" type="button" data-close>Cancel</button>
   </dialog>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="toast" popover="manual" role="status" aria-live="polite" hidden></div>
 </main>
+<script>
+// If a part of the app doesn't arrive, say so instead of "Connecting…" forever.
+addEventListener('error', (e) => {
+  if (e.target !== window && e.target.tagName !== 'SCRIPT') return;
+  const t = document.getElementById('loading-text');
+  t.textContent = 'Jam couldn’t load. Check your internet, then close this page and open it again.';
+}, true);
+</script>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>
