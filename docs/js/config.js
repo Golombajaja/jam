@@ -15,4 +15,7 @@ export const CONFIG = {
   spotifyClientId: "",
   // Optional: YouTube Data API v3 key, enables in-app YouTube search.
   youtubeApiKey: "AIzaSyBScctsr-lHG-z9e-2fHnqxG-XU6ez23-c",
+  // Address of the TIDAL lookup (see tidal-lookup/README.md), e.g. "https://jam-tidal-lookup.<name>.workers.dev".
+  // Without it, people have to type the name of a TIDAL song.
+  tidalLookupUrl: "",
 };

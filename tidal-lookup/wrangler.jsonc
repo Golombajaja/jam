@@ -1,0 +1,8 @@
+{
+  "name": "jam-tidal-lookup",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+  "vars": { "ALLOWED_ORIGIN": "https://golombajaja.github.io" }
+}

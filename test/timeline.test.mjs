@@ -55,7 +55,7 @@ console.log('timeline: all passed');
 {
   const q2 = T.sortedQueue({ a: { order: 1, source: 'youtube' }, t: { order: 2, source: 'tidal' } });
   const a = T.advance(T.startItem('a', 0), q2, 'a', 100000);
-  assert.equal(a.itemId, 't'); assert.equal(a.at, 100000 + T.TIDAL_LEAD_MS, 'TIDAL gets a longer lead');
+  assert.equal(a.itemId, 't'); assert.equal(a.at, 100000 + T.START_LEAD_MS, 'TIDAL starts like every other song, without a long countdown');
   console.log('timeline lead: passed');
 }
 {

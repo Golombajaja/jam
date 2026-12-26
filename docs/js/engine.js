@@ -4,16 +4,18 @@ import { expectedPosition } from './timeline.js';
 import { spotifyPlayableHere } from './spotifyAuth.js';
 
 const TICK_MS = 500;
+const MISSING_MS = 2000; // the playing song is gone from the queue for this long: move on
 const END_GRACE_MS = 600; // let the player report "ended" itself before forcing the next song
 
 export class Engine {
-  constructor(room, sources, { onStatus, needMatch, spotifyConfigured, canMatch }) {
+  constructor(room, sources, { onStatus, needMatch, spotifyConfigured, canMatch, searchesUsedUp }) {
     this.room = room;
     this.sources = sources;
     this.onStatus = onStatus;
     this.needMatch = needMatch || (() => {});
     this.spotifyConfigured = !!spotifyConfigured;
     this.canMatch = !!canMatch; // a YouTube key exists, so Spotify songs can fall back to YouTube
+    this.searchesUsedUp = searchesUsedUp || (() => false);
     this.active = null;
     this.advancedFor = '';
     this.timer = setInterval(() => this.tick(), TICK_MS);
@@ -39,16 +41,35 @@ export class Engine {
 
   tick() {
     const { pb, item } = this.current();
-    if (!item) { this.switchTo(null); return; }
+    clearTimeout(this.wakeTimer);
+    if (!item) {
+      this.blockStatus = null;
+      this.note = null;
+      this.switchTo(null);
+      this.onStatus(null); // e.g. a "looking for this song" message that no longer applies
+      this.skipMissing(pb);
+      return;
+    }
+    this.missing = null;
     const { name, play, can, note } = this.route(item);
     const src = this.sources[name];
-    if (!src) { this.switchTo(null); return; }
+    if (!src) {
+      this.switchTo(null);
+      this.onStatus(can.ok ? null : can);
+      return;
+    }
     this.switchTo(name);
     const expected = expectedPosition(pb, serverNow());
     this.blockStatus = can.ok ? null : can;
     this.note = note;
     if (can.ok) {
-      Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
+      try {
+        Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
+      } catch (e) {
+        console.warn('sync failed', e);
+      }
+      const wake = src.wakeIn?.(expected, !!pb.playing);
+      if (wake != null && wake < TICK_MS) this.wakeTimer = setTimeout(() => this.tick(), wake);
     }
     this.emitStatus();
 
@@ -56,14 +77,47 @@ export class Engine {
     // this phone can't play the song (e.g. no Spotify) or missed the "ended" event.
     const key = `${item.id}:${pb.rev}`;
     if (pb.playing && item.durationMs && expected >= item.durationMs + END_GRACE_MS && this.advancedFor !== key) {
-      this.advancedFor = key;
-      this.room.advanceFrom(item.id);
+      this.moveOn(key, item.id);
     }
+  }
+
+  moveOn(key, itemId) {
+    this.advancedFor = key;
+    this.room.advanceFrom(itemId).catch((e) => {
+      console.warn('could not move on', e);
+      setTimeout(() => { if (this.advancedFor === key) this.advancedFor = ''; }, 3000); // try again
+    });
+  }
+
+  // Someone removed a song in the same moment as it started somewhere else. Without this,
+  // the Jam would wait silently for a song that no longer exists.
+  skipMissing(pb) {
+    if (!pb?.itemId || pb.ended) { this.missing = null; return; }
+    const key = `${pb.itemId}:${pb.rev}`;
+    if (this.missing?.key !== key) this.missing = { key, since: Date.now() };
+    else if (Date.now() - this.missing.since > MISSING_MS && this.advancedFor !== key) this.moveOn(key, pb.itemId);
   }
 
   // Decides how this phone plays the item. A Spotify song on a phone without
   // Spotify Premium plays its matching YouTube version instead, on the same timeline.
+  // A TIDAL song does so on every phone: TIDAL doesn't let other apps control its app, and
+  // its developer player only plays 30-second previews.
   route(item) {
+    if (item.source === 'tidal') {
+      if (item.ytMatch && item.ytMatch !== 'none') {
+        return {
+          name: 'youtube',
+          play: { ...item, ref: item.ytMatch },
+          can: { ok: true },
+          note: { kind: 'tidal-youtube', text: 'Playing the YouTube version of this TIDAL song.' },
+        };
+      }
+      this.needMatch(item); // finds a version, or skips the song
+      const text = this.searchesUsedUp()
+        ? 'Jam can’t look up this TIDAL song right now because today’s searches are used up. Tap Next, or add it again as a YouTube link.'
+        : 'Looking for the YouTube version of this song…';
+      return { name: null, play: item, can: { ok: false, kind: 'tidal-nomatch', text }, note: null };
+    }
     if (item.source !== 'spotify' || spotifyPlayableHere()) {
       const src = this.sources[item.source];
       const play = item.source === 'spotify' ? { ...item, next: this.followingSpotify(item) } : item;
@@ -75,16 +129,26 @@ export class Engine {
         name: 'youtube',
         play: { ...item, ref: item.ytMatch },
         can: { ok: true },
-        note: { kind: 'fallback', text: 'Playing the YouTube version of this Spotify song (no Spotify Premium connected on this phone).', ...offer },
+        note: { kind: 'fallback', text: this.spotifyConfigured
+          ? 'Playing the YouTube version of this Spotify song (no Spotify Premium connected on this phone).'
+          : 'Playing the YouTube version of this Spotify song.', ...offer },
       };
     }
     if (!this.canMatch || item.ytMatch === 'none') {
       const text = item.ytMatch === 'none'
-        ? 'No YouTube version of this song was found. Connect Spotify Premium to hear it.'
+        ? `No YouTube version of this song was found. ${this.spotifyConfigured ? 'Connect Spotify Premium to hear it.' : 'Tap Next, or add it again as a YouTube link.'}`
         : this.spotifyConfigured ? 'Connect Spotify (Premium) to hear this song.' : "This phone can't play Spotify songs.";
       return { name: 'spotify', play: item, can: { ok: false, kind: 'spotify-connect', text, ...offer }, note: null };
     }
     this.needMatch(item);
+    if (this.searchesUsedUp()) {
+      return {
+        name: 'spotify',
+        play: item,
+        can: { ok: false, kind: 'spotify-nomatch', text: 'Jam can’t look up this Spotify song right now because today’s searches are used up. Tap Next, or add it again as a YouTube link.', ...offer },
+        note: null,
+      };
+    }
     return {
       name: 'spotify',
       play: item,
@@ -120,8 +184,7 @@ export class Engine {
     // Only trust "ended" near the real end, not after a stray stop.
     const expected = expectedPosition(pb, serverNow());
     if (item.durationMs ? expected < item.durationMs - 5000 : expected < 5000) return;
-    this.advancedFor = key;
-    this.room.advanceFrom(itemId);
+    this.moveOn(key, itemId);
   }
 
   switchTo(name) {
@@ -133,6 +196,8 @@ export class Engine {
 
   destroy() {
     clearInterval(this.timer);
+    clearTimeout(this.wakeTimer);
     this.switchTo(null);
+    for (const s of Object.values(this.sources)) s.destroy?.();
   }
 }

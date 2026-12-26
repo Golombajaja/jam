@@ -47,14 +47,17 @@ export function parseLink(input) {
     return { error: 'This is a Spotify short link. In Spotify, tap Share → Copy link to get the full open.spotify.com link.' };
   }
 
-  if (host === 'tidal.com' || host === 'listen.tidal.com' || host === 'link.tidal.com') {
+  if (host === 'tidal.com' || host === 'listen.tidal.com') {
     const i = parts.indexOf('track');
     if (i >= 0 && /^\d+$/.test(parts[i + 1] || '')) return { source: 'tidal', ref: parts[i + 1] };
-    if (host === 'link.tidal.com') return { error: 'This is a TIDAL short link. Open it once and copy the full tidal.com/track link.' };
     return { error: "That TIDAL link doesn't point to a song." };
   }
 
   return { error: "That doesn't look like a YouTube, Spotify or TIDAL link." };
+}
+
+export function tidalUrl(ref) {
+  return `https://tidal.com/browse/track/${encodeURIComponent(ref)}`;
 }
 
 function ytResult(id) {

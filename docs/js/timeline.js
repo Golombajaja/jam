@@ -7,11 +7,6 @@
 
 export const START_LEAD_MS = 1500;   // delay before a newly started song begins
 export const PREV_RESTART_MS = 3000; // "previous" restarts the song after this point
-export const TIDAL_LEAD_MS = 15000;  // TIDAL is started by hand, so give people time to get ready
-
-export function leadFor(item) {
-  return item && item.source === 'tidal' ? TIDAL_LEAD_MS : START_LEAD_MS;
-}
 
 export function expectedPosition(playback, serverNow) {
   if (!playback || !playback.itemId) return 0;
@@ -29,7 +24,7 @@ export function sortedQueue(queueObj) {
 export function nextItem(queue, currentId) {
   if (!queue.length) return null;
   const i = queue.findIndex((q) => q.id === currentId);
-  if (i < 0) return queue[0];
+  if (i < 0) return queue.find((q) => !q.unplayable) || null;
   for (let j = i + 1; j < queue.length; j++) if (!queue[j].unplayable) return queue[j];
   return null;
 }
@@ -69,8 +64,12 @@ export function orderAtEnd(queue) {
 
 // --- state transitions: each returns the new playback object (or null for "no change").
 
-export function startItem(itemId, serverNow, prevRev = 0, by = null, lead = START_LEAD_MS) {
-  return { itemId, playing: true, positionMs: 0, at: serverNow + lead, rev: prevRev + 1, ended: false, by };
+export function startItem(itemId, serverNow, prevRev = 0, by = null) {
+  return { itemId, playing: true, positionMs: 0, at: serverNow + START_LEAD_MS, rev: prevRev + 1, ended: false, by };
+}
+
+export function justStartedBySomeoneElse(pb, serverNow, me) {
+  return !!pb.playing && !pb.positionMs && serverNow < pb.at && !!pb.by && pb.by !== me;
 }
 
 export function play(pb, serverNow, by) {
@@ -106,7 +105,7 @@ export function advance(pb, queue, fromItemId, serverNow, by) {
       return { itemId: nxt.id, playing: true, positionMs: 0, at: endAt, rev: (pb.rev || 0) + 1, ended: false, by };
     }
   }
-  if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by, leadFor(nxt));
+  if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by);
   return { ...pb, playing: false, positionMs: 0, at: serverNow, ended: true, rev: (pb.rev || 0) + 1, by };
 }
 
@@ -115,5 +114,5 @@ export function previous(pb, queue, serverNow, by) {
   if (expectedPosition(pb, serverNow) > PREV_RESTART_MS) return seek(pb, 0, serverNow, by);
   const p = prevItem(queue, pb.itemId);
   if (!p) return seek(pb, 0, serverNow, by);
-  return startItem(p.id, serverNow, pb.rev || 0, by, leadFor(p));
+  return startItem(p.id, serverNow, pb.rev || 0, by);
 }

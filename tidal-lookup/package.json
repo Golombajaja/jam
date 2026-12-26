@@ -1,0 +1,19 @@
+{
+  "name": "jam-tidal-lookup",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ALLOWED_ORIGIN": {
+        "description": "The website that may use this lookup. Leave it as it is."
+      }
+    }
+  }
+}

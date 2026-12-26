@@ -3,10 +3,11 @@
 // to exercise the app's real player code.
 import crypto from 'node:crypto';
 
-export const testConfig = (youtubeApiKey = '') => `export const CONFIG = {
+export const testConfig = (youtubeApiKey = '', tidalLookupUrl = '') => `export const CONFIG = {
   firebase: null,
   spotifyClientId: 'test-client-id',
   youtubeApiKey: ${JSON.stringify(youtubeApiKey)},
+  tidalLookupUrl: ${JSON.stringify(tidalLookupUrl)},
 };`;
 export const TEST_CONFIG = testConfig('');
 
@@ -21,7 +22,10 @@ export async function installYouTubeData(context, calls = []) {
     const u = new URL(route.request().url());
     calls.push(u.pathname.split('/').pop() + ':' + (u.searchParams.get('q') || u.searchParams.get('id')));
     const cors = { 'Access-Control-Allow-Origin': '*' };
-    if (u.searchParams.get('key') !== 'test-yt-key') return route.fulfill({ status: 403, headers: cors, body: '{}' });
+    // the day's searches are used up; looking up a pasted video still works
+    if (u.searchParams.get('key') === 'used-up-key') {
+      if (u.pathname.endsWith('/search')) return route.fulfill({ status: 403, headers: cors, contentType: 'application/json', body: JSON.stringify({ error: { code: 403, errors: [{ reason: 'quotaExceeded' }] } }) });
+    } else if (u.searchParams.get('key') !== 'test-yt-key') return route.fulfill({ status: 403, headers: cors, body: '{}' });
     if (u.pathname.endsWith('/search')) {
       const q = u.searchParams.get('q') || '';
       const ids = /nothing/i.test(q) ? [] : Object.keys(VIDEOS);
@@ -40,7 +44,7 @@ export async function installYouTubeData(context, calls = []) {
 // sound starts (iPhone autoplay rules); NOEMBEDxxxx returns error 150.
 export const YT_MOCK = `
 (() => {
-  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120 };
+  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120, TOPICAUDIO1: 30 };
   const S = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
   class Player {
     constructor(el, opts) {
@@ -67,10 +71,12 @@ export const YT_MOCK = `
     _dur() { return DUR[this.videoId] || 20; }
     _checkEnd() { if (this.state === S.PLAYING && this._now() >= this._dur()) { this.base = this._dur(); this._set(S.ENDED); } }
     _cue(id, start) {
-      if (String(id).startsWith('NOEMBED')) { this.videoId = id; setTimeout(() => this.videoId === id && this.ev.onError && this.ev.onError({ data: 150 }), 30); return; }
-      this.videoId = id; this.base = start || 0; this._set(S.CUED);
+      if (String(id).startsWith('NOEMBED')) { this.videoId = id; this.state = S.UNSTARTED; const wasFine = this.fine; this.fine = false;
+        setTimeout(() => { if (this.videoId !== id) return; this.ev.onError && this.ev.onError({ data: 150 }); if (wasFine) this.named = id; }, 30); return; }
+      this.videoId = id; this.named = id; this.fine = true; this.base = start || 0; this._set(S.CUED);
     }
     _play() {
+      if (String(this.videoId).startsWith('NOEMBED')) return; // refused videos don't react to play
       if (this.blocked) { this.calls.push('play-blocked'); return; }
       if (this.state === S.PLAYING || this.state === S.BUFFERING) return;
       const pos = this.base; this._set(S.BUFFERING);
@@ -103,7 +109,8 @@ export const YT_MOCK = `
     getCurrentTime() { const q = window.__ytQuantize; const t = this._now(); return q ? Math.floor(t / q) * q : t; }
     getDuration() { return this.state === S.CUED || this.state === S.UNSTARTED ? 0 : this._dur(); }
     getPlayerState() { return this.state; }
-    getVideoData() { return { video_id: this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
+    // like the real player: when a video is refused, the error comes while the previous one is still named
+    getVideoData() { return { video_id: this.named || this.videoId, title: 'Video ' + this.videoId, author: 'Channel ' + this.videoId.slice(0, 3) }; }
   }
   for (const ev of ['click', 'touchend']) window.addEventListener(ev, (e) => { if (e.isTrusted) window.__lastTap = performance.now(); }, true);
   window.YT = { Player, PlayerState: S };

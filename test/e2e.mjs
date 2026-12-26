@@ -2,17 +2,23 @@
 // Firebase emulator, with YouTube and Spotify replaced by mocks (test/mocks.mjs).
 import { chromium, devices } from 'playwright';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import { testConfig, YT_MOCK, SpotifyMock, PNG, installYouTubeData } from './mocks.mjs';
 
-const BASE = 'http://127.0.0.1:8080/jam/';
+const BASE = process.env.BASE || 'http://127.0.0.1:8080/jam/';
 const Q = '?test=1&emu=127.0.0.1:9000';
 const only = process.argv[2];
+// SHARD=1/3 runs every third test, so that three runs side by side cover them all.
+const [shard, shards] = (process.env.SHARD || '').split('/').map(Number);
+let testNo = 0;
 let failures = 0;
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
 
-async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '' } = {}) {
+async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '', tidalLookup = '' } = {}) {
   const context = await browser.newContext({ ...devices[deviceName], serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
-  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey) }));
+  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey, tidalLookup) }));
   const ytData = [];
   await installYouTubeData(context, ytData);
   await context.route('https://www.youtube.com/iframe_api', (r) => r.fulfill({ contentType: 'text/javascript', body: YT_MOCK }));
@@ -60,7 +66,6 @@ async function addSong(page, text, extra) {
   await page.click('#btn-add');
   await page.fill('#add-input', text);
   if (extra?.tidalTitle) await page.fill('#tidal-title', extra.tidalTitle);
-  if (extra?.tidalLength) await page.fill('#tidal-length', extra.tidalLength);
   await page.click('#form-add button[type=submit]');
   await page.waitForFunction(() => !document.getElementById('dlg-add').open);
 }
@@ -97,6 +102,7 @@ async function offsets(phones, getPos = fakePos) {
 
 async function test(name, fn) {
   if (only && !name.toLowerCase().includes(only.toLowerCase())) return;
+  if (shards && testNo++ % shards !== shard - 1) return;
   const t0 = Date.now();
   try {
     await fn();
@@ -143,6 +149,61 @@ await test('Start, invite by link, join, presence', async () => {
   await waitFor(async () => (await a.textContent('#member-count')) === '1', 'A sees 1 person after B left');
   noErrors(a);
   await closeAll(a);
+});
+
+await test('Starting a Jam deletes Jams unused for more than 40 days, and only those', async () => {
+  // Seeded with admin rights (the emulator accepts "Bearer owner"), so the rules are bypassed here.
+  const admin = (path, value) => fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, {
+    method: value === null ? 'DELETE' : 'PUT', headers: { Authorization: 'Bearer owner' }, body: value === null ? undefined : JSON.stringify(value),
+  });
+  const read = async (path) => (await fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const seeds = { STALE2: 41, FRESH3: 39 };
+  for (const [c, days] of Object.entries(seeds)) {
+    await admin(`rooms/${c}`, { meta: { createdAt: now - 60 * DAY, createdBy: 'x' }, queue: { s1: { source: 'youtube', ref: 'abc', order: 1 } } });
+    await admin(`activity/${c}`, now - days * DAY);
+  }
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await waitFor(async () => (await read('rooms/STALE2')) === null, 'the 41-day-old Jam is deleted', 5000);
+  assert.equal(await read('activity/STALE2'), null, 'its activity entry is deleted too');
+  assert.ok(await read('rooms/FRESH3'), 'the 39-day-old Jam is kept');
+  assert.ok(await read(`activity/${code}`), 'the new Jam has an activity entry');
+  noErrors(a);
+  await closeAll(a);
+  await admin('rooms/FRESH3', null);
+  await admin('activity/FRESH3', null);
+});
+
+await test("Privacy: pictures from unknown sites are never loaded; leaving takes the name off one's songs", async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const outside = [];
+  await b.ctx.route('https://tracker.example/**', (r) => { outside.push(r.request().url()); return r.abort(); });
+  const code = await startJam(a, 'Anna');
+  await addSong(a, 'fake:200000');
+  // stored without the rules, like a picture saved before they were tightened
+  const put = await fetch(`http://127.0.0.1:9000/rooms/${code}/queue/evil.json?ns=demo-jam-default-rtdb`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer owner' },
+    body: JSON.stringify({ source: 'fake', ref: 'fake:100000', order: 9, title: 'Evil', thumb: 'https://tracker.example/p.png' }),
+  });
+  assert.ok(put.ok);
+  await joinJam(b, code, 'Ben');
+  await waitFor(async () => (await b.locator('.qitem').count()) === 2, 'both songs are shown');
+  await waitFor(async () => /added by Anna/.test(await b.textContent('#queue')), 'the name is shown');
+  // details over the database's limits are trimmed or left out instead of losing the whole song
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'fake', ref: 'fake:5', title: 'L'.repeat(300), durationMs: 9e9, thumb: 'https://tracker.example/q.png' }));
+  const long = (await a.evaluate(() => window.__jam.room.queue)).find((q) => q.ref === 'fake:5');
+  assert.deepEqual([long.title.length, long.durationMs, long.thumb], [200, undefined, undefined]);
+  await a.click('#btn-leave');
+  await a.waitForSelector('#view-home:not([hidden])');
+  await waitFor(async () => !/Anna/.test(await b.textContent('#view-room')), 'the name is gone');
+  assert.equal(await b.locator('.qitem').count(), 3, 'the songs stay');
+  assert.deepEqual(outside, []);
+  assert.deepEqual(a.errors.concat(b.errors), []);
+  await closeAll(a, b);
 });
 
 await test('Join with typed code, wrong code, remembered name on reload', async () => {
@@ -242,6 +303,18 @@ await test('Two phones pressing Next at the same moment skip only one song', asy
   await sleep(1500);
   assert.equal((await pb(a)).itemId, q[1], 'only one skip');
   assert.equal((await pb(b)).itemId, q[1]);
+  // half a second apart is still "the same moment" for two people
+  await a.click('#btn-prev'); // back to the first song (or its start)
+  await waitFor(async () => (await pb(b)).itemId === q[0] && (await expected(b)) > 300, 'first song again');
+  await a.click('#btn-next');
+  await waitFor(async () => (await pb(b)).itemId === q[1], 'B sees the skip');
+  await b.click('#btn-next');
+  await sleep(500);
+  assert.equal((await pb(b)).itemId, q[1], 'still only one skip');
+  // once the song plays, or for the same person, Next skips as usual
+  await waitFor(async () => (await expected(b)) > 100, 'second song plays');
+  await b.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId === q[2], 'skipped');
   noErrors(a, b);
   await closeAll(a, b);
 });
@@ -455,11 +528,17 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   // First song: each phone learns its own start delay.
   await addSong(a, 'https://youtu.be/aaaaaaaaaaa');
   await addSong(a, 'https://youtu.be/LONGLONGLON');
-  const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
+  // Where the sound really is, read together with the shared position. The slow phone's own
+  // clock only moves every 250 ms, so asking that would add up to 250 ms of measuring error.
+  const offs = (phones) => Promise.all(phones.map((p) => p.evaluate(() => {
+    const { room, serverNow } = window.__jam;
+    const b = room.data.playback;
+    return Math.round(window.__yt._now() * 1000 - (b.positionMs + serverNow() - b.at));
+  })));
   const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
   // each new song lines every phone up once, in its first seconds
-  await waitFor(async () => (await expected(a)) > 5000, 'first song 5 s in', 15000);
-  const first = (await offsets([a, b], ytPos)).map(Math.abs);
+  await waitFor(async () => (await expected(a)) > 7000, 'first song 7 s in', 15000);
+  const first = (await offs([a, b])).map(Math.abs);
   console.log(`   first song after its start check: ${first} ms`);
   assert.ok(Math.max(...first) <= 300, `first song lined up at its start: ${first}`);
   await waitFor(async () => (await pb(a)).itemId === q[1] && (await expected(a)) > 0, 'second song started', 25000);
@@ -468,7 +547,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   let worst = 0;
   for (let i = 0; i < 20; i++) {
     await sleep(500);
-    worst = Math.max(worst, ...(await offsets([a, b], ytPos)).map(Math.abs));
+    worst = Math.max(worst, ...(await offs([a, b])).map(Math.abs));
   }
   const seeksAfter = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   const extraSeeks = seeksAfter.map((x, i) => x - seeksBefore[i]);
@@ -482,7 +561,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   await sleep(7000);
   const s2 = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   assert.ok(s2[1] - seeksAfter[1] <= 2, `resume used ${s2[1] - seeksAfter[1]} seeks on the slow phone`);
-  const off = (await offsets([a, b], ytPos)).map(Math.abs);
+  const off = (await offs([a, b])).map(Math.abs);
   assert.ok(Math.max(...off) <= 450, `after resume ${off}`);
   const rateCalls = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.calls.filter((c) => c.startsWith('rate:')).length)));
   assert.deepEqual(rateCalls, [0, 0], 'playback speed never changed');
@@ -496,7 +575,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   await a.evaluate(() => window.__jam.room.seekTo(60000));
   await sleep(300);
   await b.evaluate(() => { const y = window.__yt; y.base = Math.max(0, y._now() - 31); y.since = performance.now(); });
-  await waitFor(async () => Math.abs((await offsets([b], ytPos))[0]) < 600, 'pulled back after 30+ s apart', 12000);
+  await waitFor(async () => Math.abs((await offs([b]))[0]) < 600, 'pulled back after 30+ s apart', 12000);
   noErrors(a, b);
   await closeAll(a, b);
 });
@@ -755,7 +834,7 @@ await test('Screen locked: Spotify plays on through the next songs, Jam catches 
   await spA.ctx.close(); await spB.ctx.close();
 });
 
-await test('Spotify search adds songs; TIDAL songs use a countdown', async () => {
+await test('Spotify search adds songs', async () => {
   const a = await phone('A', 'Pixel 7');
   await startJam(a, 'Ana');
   await a.click('#btn-spotify');
@@ -767,78 +846,194 @@ await test('Spotify search adds songs; TIDAL songs use a countdown', async () =>
   await a.click('#results li >> nth=1');
   await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 1, 'search result added');
   assert.equal(await a.evaluate(() => window.__jam.room.queue[0].ref), 'SEARCH1111111111111111');
-  // TIDAL
-  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: 'My TIDAL Song' });
-  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
-  await a.click(`#queue li[data-id="${q[1]}"]`);
-  await a.click('#item-play');
-  await waitFor(async () => (await a.textContent('#status-text')).includes('Press play there in'), 'TIDAL countdown');
-  assert.equal(await a.getAttribute('#status-link', 'href'), 'https://tidal.com/browse/track/77646169');
-  assert.equal(await a.textContent('#now-title'), 'My TIDAL Song');
-  await waitFor(async () => (await a.isVisible('#countdown')) && Number(await a.textContent('#countdown')) > 10, 'big countdown with about 15 s to get ready');
-  const pbT = await pb(a);
-  assert.ok(pbT.at - (await a.evaluate(() => window.__jam.serverNow())) > 10000, 'TIDAL start is ~15 s away');
   noErrors(a);
   await closeAll(a);
 });
 
-await test('Shared queue works the same for TIDAL, YouTube and Spotify songs', async () => {
-  const a = await phone('A', 'iPhone 15');
-  const b = await phone('B', 'Pixel 7');
+const ytPos = (p) => p.evaluate(() => (window.__yt ? window.__yt.getCurrentTime() * 1000 : null));
+const ytState = (p) => p.evaluate(() => (window.__yt ? window.__yt.getPlayerState() : null));
+const SONG = 'Never Gonna Give You Up - Rick Astley';
+
+await test('TIDAL plays by itself on every phone: start, pause, seek, skip, auto-advance, in sync', async () => {
+  const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
+  const b = await phone('B', 'Pixel 7', { ytKey: 'test-yt-key' });
   const code = await startJam(a, 'Ana');
   await joinJam(b, code, 'Ben');
-  // both phones add songs from all three services
-  await addSong(a, 'https://tidal.com/browse/track/111', { tidalTitle: 'Tidal One' });
+  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: SONG });
+  await addSong(b, 'https://listen.tidal.com/track/222', { tidalTitle: SONG });
   await addSong(b, 'https://youtu.be/aaaaaaaaaaa');
-  await addSong(b, 'https://listen.tidal.com/track/222');
-  await addSong(a, 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
-  await waitFor(async () => (await a.$$('#queue li')).length === 4 && (await b.$$('#queue li')).length === 4, 'both see 4 songs');
-  const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
-  // first song (TIDAL) started by itself, with the countdown, on both phones
-  assert.equal((await pb(b)).itemId, q[0]);
-  await waitFor(async () => (await b.textContent('#status-text')).includes('Press play there in'), 'B sees TIDAL countdown');
-  // B moves the second TIDAL song to play next, then removes the YouTube video
-  await b.click(`#queue li[data-id="${q[2]}"]`);
-  await b.click('#item-next');
-  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.map((x) => x.id)))[1] === q[2], 'TIDAL song moved up on A');
-  await b.click(`#queue li[data-id="${q[1]}"]`);
-  await b.click('#item-remove');
-  await waitFor(async () => (await a.$$('#queue li')).length === 3, 'YouTube video removed on A');
-  // Next from A: second TIDAL song, again with a fresh countdown on both
-  await a.click('#btn-next');
-  await waitFor(async () => (await pb(b)).itemId === q[2], 'moved to second TIDAL song');
-  await waitFor(async () => (await b.textContent('#now-title')) === 'TIDAL song', 'B shows it');
-  await waitFor(async () => (await a.textContent('#status-text')).includes('Press play there in'), 'A sees new countdown');
-  // pause and resume work on TIDAL songs too
+  const q = await waitFor(async () => { const x = await a.evaluate(() => window.__jam.room.queue); return x.length === 3 && x; }, 'A sees 3 songs');
+  assert.equal(q[0].ytMatch, 'TOPICAUDIO1', 'official audio picked');
+  assert.equal(q[0].durationMs, 30000, 'length known without typing it');
+  const lead = (await pb(a)).at - q[0].addedAt;
+  assert.ok(lead < 4000, `starts right away, no long countdown (${lead} ms)`);
+  // starts on both phones without anyone pressing anything
+  await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1, 'plays on both phones');
+  assert.equal(await a.textContent('#now-title'), SONG, 'keeps the typed name');
+  assert.ok((await b.textContent('#status-text')).includes('YouTube version of this TIDAL song'), 'says where the sound is from');
+  assert.ok(!(await b.isVisible('#status-link')) && !(await b.isVisible('#status-btn')), 'nothing to press');
+  await sleep(3000);
+  for (const o of await offsets([a, b], ytPos)) assert.ok(Math.abs(o) < 300, `in sync at the start (${o} ms)`);
+  // pause and resume from the other phone
   await b.click('#btn-play');
-  await waitFor(async () => (await a.textContent('#status-text')).includes('Pause TIDAL too'), 'pause shown');
+  await waitFor(async () => (await ytState(a)) === 2 && (await ytState(b)) === 2, 'paused on both');
   await a.click('#btn-play');
-  await waitFor(async () => (await pb(b)).playing === true, 'resumed');
-  // Next again: from TIDAL to Spotify
-  await b.click('#btn-next');
-  await waitFor(async () => (await pb(a)).itemId === q[3], 'moved on to Spotify song');
-  await waitFor(async () => (await a.textContent('#status-text')).includes('Connect Spotify'), 'Spotify status replaces TIDAL status');
-  // Previous goes back to the TIDAL song
-  await a.click('#btn-prev');
-  await waitFor(async () => (await pb(b)).itemId === q[2], 'prev back to TIDAL');
-  // A TIDAL song with a length moves on by itself, like YouTube and Spotify songs
-  await a.click('#btn-add');
-  await a.fill('#add-input', 'https://tidal.com/track/333');
-  await a.fill('#tidal-length', '3:4');
-  await a.click('#form-add button[type=submit]');
-  assert.ok((await a.textContent('#add-error')).includes('like 3:45'), 'bad length explained');
-  await a.fill('#tidal-length', '0:12');
-  await a.click('#form-add button[type=submit]');
-  await waitFor(async () => !(await a.evaluate(() => document.getElementById('dlg-add').open)), 'added');
-  const q2 = await a.evaluate(() => window.__jam.room.queue.map((x) => [x.id, x.durationMs || 0]));
-  const timed = q2.find(([, d]) => d === 12000)[0];
-  await a.click(`#queue li[data-id="${timed}"]`);
-  await a.click('#item-play');
-  await waitFor(async () => (await a.textContent('#status-text')).includes('Press play there in'), 'timed TIDAL countdown');
-  await a.evaluate(() => window.__jam.room.seekTo(11000));
-  await waitFor(async () => { const x = await pb(b); return x.itemId !== timed || x.ended; }, 'timed TIDAL song moved on by itself (last song: queue ends)', 8000);
+  await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1, 'resumed on both');
+  // seek with the slider
+  assert.ok(await a.isEnabled('#seek'), 'seeking works for TIDAL songs');
+  await a.evaluate(() => { const s = document.getElementById('seek'); s.value = '600'; s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change')); });
+  await waitFor(async () => (await ytPos(b)) > 17500, 'B followed the seek');
+  await sleep(1500);
+  for (const o of await offsets([a, b], ytPos)) assert.ok(Math.abs(o) < 600, `in sync after seeking (${o} ms)`);
+  // the end of the song starts the next TIDAL song by itself, on both
+  await b.evaluate(() => window.__jam.room.seekTo(27000));
+  await waitFor(async () => (await pb(a)).itemId === q[1].id, 'moved on by itself', 8000);
+  await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1 && (await ytPos(a)) < 10000 && (await ytPos(b)) < 10000, 'next TIDAL song plays on both');
+  await waitFor(async () => (await b.getAttribute('#queue li.current', 'data-id')) === q[1].id, 'the queue marks the new song');
+  // skip to a normal YouTube video and back
+  await a.click('#btn-next');
+  await waitFor(async () => (await a.evaluate(() => window.__yt.videoId)) === 'aaaaaaaaaaa' && (await b.evaluate(() => window.__yt.videoId)) === 'aaaaaaaaaaa', 'skipped to YouTube');
+  await b.click('#btn-prev');
+  await waitFor(async () => (await pb(a)).itemId === q[1].id && (await a.evaluate(() => window.__yt.videoId)) === 'TOPICAUDIO1', 'back to TIDAL');
   noErrors(a, b);
   await closeAll(a, b);
+});
+
+await test('TIDAL: asks for the name, explains a missing version, remembers songs', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  const searches = () => a.ytData.filter((x) => x.startsWith('search:')).length;
+  const inDialog = () => a.evaluate(() => document.getElementById('dlg-add').open);
+  await a.click('#btn-add');
+  await a.waitForFunction(() => document.activeElement?.id === 'add-input'); // the sheet focuses it once open
+  await a.fill('#add-input', 'https://tidal.com/track/333');
+  assert.ok(await a.isVisible('#tidal-title'), 'name field shown');
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => (await a.textContent('#add-error')).includes('Type the song and artist'), 'asks for the name');
+  await a.fill('#tidal-title', 'nothing like this');
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => (await a.textContent('#add-error')).includes('No YouTube version'), 'explains that nothing was found');
+  assert.equal(await a.evaluate(() => window.__jam.room.queue.length), 0, 'no silent song added');
+  await a.fill('#tidal-title', SONG);
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => !(await inDialog()), 'added');
+  // same song again: name filled in, no new search
+  const before = searches();
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'https://tidal.com/browse/track/333');
+  assert.equal(await a.inputValue('#tidal-title'), SONG, 'name remembered');
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => !(await inDialog()), 'added again');
+  assert.equal(searches(), before, 'no second YouTube search for the same song');
+  // Android share sheet: the Add sheet opens with the link, only the name is missing
+  await a.goto(`${BASE}?test=1&emu=127.0.0.1:9000&text=${encodeURIComponent('https://tidal.com/track/334')}`);
+  await a.waitForSelector('#dlg-add[open]');
+  await waitFor(async () => (await a.inputValue('#add-input')).includes('tidal.com/track/334'), 'link kept');
+  await a.fill('#tidal-title', SONG);
+  await a.click('#form-add button[type=submit]');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 3, 'shared song added');
+  noErrors(a);
+  await closeAll(a);
+});
+
+// The TIDAL lookup and YouTube, with a studio, a live and a remix version of the same song.
+async function installTidalWorld(page) {
+  const calls = { lookup: 0, search: [] };
+  const SONGS = {
+    1: { title: 'Song X', version: '', isrc: 'AAA000000001', durationMs: 30000 },
+    2: { title: 'Song X', version: 'Live', isrc: 'AAA000000002', durationMs: 31000 },
+    3: { title: 'Song X', version: 'Some DJ Remix', isrc: 'AAA000000003', durationMs: 30000 },
+    4: { title: 'Song X', version: 'Demo', isrc: 'AAA000000004', durationMs: 30000 },
+  };
+  const label = (title, album) => `Provided to YouTube by Label\n\n${title} · Band\n\n${album}\n\n℗ 2020 Label`;
+  const VIDEOS = {
+    studioaudio: ['Song X', 'Band - Topic', 'PT30S', label('Song X', 'Album')],
+    liveaudio01: ['Song X (Live)', 'Band - Topic', 'PT31S', label('Song X (Live)', 'Album')],
+    remixaudio1: ['Song X (Some DJ Remix)', 'Band - Topic', 'PT30S', label('Song X (Some DJ Remix)', 'Album')],
+    fanupload01: ['Band - Song X (Demo)', 'Some Fan', 'PT30S', 'my favourite'],
+  };
+  const cors = { 'Access-Control-Allow-Origin': '*' };
+  await page.route('https://lookup.test/track/*', (r) => {
+    calls.lookup++;
+    if (calls.down) return r.fulfill({ status: 502, headers: cors, body: '{}' });
+    const s = SONGS[r.request().url().split('/').pop()];
+    return r.fulfill({ status: s ? 200 : 404, headers: cors, contentType: 'application/json', body: JSON.stringify(s ? { ...s, artists: ['Band'], album: 'Album', country: 'CH' } : {}) });
+  });
+  await page.route('https://www.googleapis.com/youtube/v3/**', (r) => {
+    const u = new URL(r.request().url());
+    const json = (items) => r.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify({ items }) });
+    const item = (id) => ({ title: VIDEOS[id][0], channelTitle: VIDEOS[id][1], description: VIDEOS[id][3] });
+    if (u.pathname.endsWith('/search')) {
+      calls.search.push(u.searchParams.get('q'));
+      return json(Object.keys(VIDEOS).map((id) => ({ id: { videoId: id }, snippet: item(id) })));
+    }
+    return json(u.searchParams.get('id').split(',').map((id) => ({ id, snippet: item(id), contentDetails: { duration: VIDEOS[id][2] }, status: { embeddable: true } })));
+  });
+  return calls;
+}
+
+await test('TIDAL link alone: exactly that version plays, nothing to type, honest when there is none', async () => {
+  const opts = { ytKey: 'test-yt-key', tidalLookup: 'https://lookup.test' };
+  const a = await phone('A', 'iPhone 15', opts);
+  const b = await phone('B', 'Pixel 7', opts);
+  const calls = await installTidalWorld(a);
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  const paste = async (n) => {
+    if (!(await a.evaluate(() => document.getElementById('dlg-add').open))) {
+      await a.click('#btn-add');
+      await a.waitForFunction(() => document.activeElement?.id === 'add-input'); // the sheet focuses it once open
+    }
+    await a.fill('#add-input', `https://tidal.com/track/${n}/u`);
+    assert.ok(!(await a.isVisible('#tidal-title')), 'no name to type');
+    await a.click('#btn-add-submit');
+  };
+  const queue = () => b.evaluate(() => window.__jam.room.queue.map((x) => [x.ytMatch, x.title, x.artist, x.durationMs]));
+  for (const n of [1, 2, 3]) {
+    await paste(n);
+    await waitFor(async () => (await queue()).length === n, `song ${n} added`);
+    await a.waitForFunction(() => !document.getElementById('dlg-add').open);
+  }
+  assert.deepEqual(await queue(), [
+    ['studioaudio', 'Song X', 'Band', 30000],
+    ['liveaudio01', 'Song X (Live)', 'Band', 31000],
+    ['remixaudio1', 'Song X (Some DJ Remix)', 'Band', 30000],
+  ]);
+  assert.deepEqual(calls.search, ['AAA000000001', 'AAA000000002', 'AAA000000003'], 'one search per song, by recording code');
+  await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1, 'plays on both phones');
+  assert.equal(await b.evaluate(() => window.__yt.videoId), 'studioaudio');
+  // the same song again is free
+  await paste(1);
+  await waitFor(async () => (await queue()).length === 4, 'added again');
+  assert.equal(calls.search.length, 3);
+  assert.equal(calls.lookup, 3);
+  await a.waitForFunction(() => !document.getElementById('dlg-add').open);
+  // only a fan upload exists: refused, and the song is named
+  await paste(4);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('“Song X (Demo)” by Band isn’t on YouTube in exactly this version'), 'says there is no same version');
+  await paste(99);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('TIDAL doesn’t know this song'), 'unknown song explained');
+  calls.down = true;
+  await paste(4);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('can’t reach TIDAL'), 'lookup failure explained');
+  assert.equal((await queue()).length, 4, 'nothing wrong was added');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Add', 'button usable again');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('TIDAL songs from an older Jam are matched when they play, or skipped if they have no name', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  await a.evaluate(async (title) => {
+    const { room } = window.__jam;
+    await room.addItem({ source: 'tidal', ref: '1' });
+    await room.addItem({ source: 'tidal', ref: '2', title });
+  }, SONG);
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue[0]?.unplayable || '')).includes('No YouTube version'), 'nameless song skipped');
+  await waitFor(async () => (await ytState(a)) === 1 && (await a.evaluate(() => window.__jam.room.queue[1].ytMatch)) === 'TOPICAUDIO1', 'named song matched and playing');
+  noErrors(a);
+  await closeAll(a);
 });
 
 await test('Bad links get a clear message; Android share adds to the Jam', async () => {
@@ -858,8 +1053,327 @@ await test('Bad links get a clear message; Android share adds to the Jam', async
   await closeAll(a);
 });
 
-await test('Screenshots of every screen (visual check)', async () => {
+await test('Newcomer: home and invite explain themselves, help opens everywhere', async () => {
+  const a = await phone('A', 'iPhone SE', { ytKey: 'test-yt-key' });
+  await a.goto(BASE + Q);
+  await a.waitForSelector('#view-home:not([hidden])');
+  assert.equal(await a.locator('.steps li').count(), 3);
+  await a.click('#view-home [data-help]');
+  assert.ok(await a.isVisible('#dlg-help'), 'help opens on the home screen');
+  assert.equal(await a.evaluate(() => document.getElementById('dlg-help').scrollTop), 0, 'help opens at its top');
+  await a.click('#dlg-help [data-close]');
+  const code = await startJam(a, 'Ana');
+  await a.click('#view-room [data-help]');
+  assert.ok(await a.isVisible('#dlg-help'), 'help opens in the Jam');
+  await a.click('#dlg-help [data-close]');
+  const b = await phone('B', 'Pixel 7');
+  await b.goto(`${BASE}${Q}&r=${code}`);
+  await waitFor(async () => (await b.textContent('#name-intro')).includes('same music as everyone'), 'invited person is told what this is');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Newcomer: help does not promise Spotify sign-in when it is not set up', async () => {
   const a = await phone('A', 'iPhone 15');
+  await a.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const CONFIG = { firebase: null, spotifyClientId: '', youtubeApiKey: 'test-yt-key' };" }));
+  await a.goto(BASE + Q);
+  await a.click('#view-home [data-help]');
+  const t = await a.textContent('#help-spotify');
+  assert.ok(t.includes('YouTube version') && !t.includes('Premium'), t);
+  await closeAll(a);
+});
+
+await test('Search: one YouTube search per tap on Search, none while typing, repeats are free', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.type('#add-input', 'never gonna', { delay: 120 });
+  await sleep(800);
+  assert.deepEqual(a.ytData, [], 'typing uses no search');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Search');
+  await a.click('#btn-add-submit');
+  await a.waitForSelector('#results li');
+  await a.click('#btn-add-submit');
+  await sleep(400);
+  assert.equal(a.ytData.length, 1, 'same words searched once');
+  await a.fill('#add-input', 'https://youtu.be/dQw4w9WgXcQ');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Add');
+  assert.equal(await a.locator('#results li').count(), 0);
+  await a.fill('#add-input', 'nothing');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => (await a.isVisible('#add-error')) && (await a.textContent('#add-error')).includes('Nothing found'), 'no results explained');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Search used up for the day: explained, links still work, silent Spotify songs refused', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await a.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const CONFIG = { firebase: null, spotifyClientId: '', youtubeApiKey: 'used-up-key' };" }));
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'some song');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => /used up.*back around \d.*paste a YouTube link/.test(await a.textContent('#add-error')), 'used up explained');
+  await a.screenshot({ path: '/tmp/shots/9-used-up.png' });
+  await a.fill('#add-input', 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => (await a.textContent('#add-error')).includes('Spotify songs need a YouTube search'), 'Spotify explained');
+  assert.equal(await a.evaluate(() => window.__jam.room.queue.length), 0, 'no silent song added');
+  await a.click('#dlg-add [data-close]');
+  await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'pasted link plays', 10000);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('YouTube blocked on a phone (ad blocker): explained, recovers by itself', async () => {
+  const a = await phone('A', 'Pixel 7');
+  let block = true;
+  await a.route('https://www.youtube.com/iframe_api', (r) => (block ? r.abort() : r.fallback()));
+  await startJam(a, 'Ana');
+  await addSong(a, 'https://youtu.be/LONGLONGLON');
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('ad blocker'), 'explained');
+  block = false;
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'plays once unblocked', 12000);
+  await waitFor(async () => !(await a.isVisible('#status')), 'message gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('No connection when starting: clear message, trying again works', async () => {
+  const a = await phone('A', 'iPhone 15');
+  let block = true;
+  await a.route('http://127.0.0.1:9099/**', (r) => (block ? r.abort() : r.fallback()));
+  await a.goto(BASE + Q);
+  await a.click('#btn-start');
+  await a.fill('#name-input', 'Ana');
+  await a.click('#btn-name');
+  await waitFor(async () => (await a.textContent('#toast')).includes('Check your internet'), 'plain message', 20000);
+  block = false;
+  await a.click('#btn-start');
+  assert.equal(await a.textContent('#btn-name'), 'Start');
+  await a.click('#btn-name');
+  await a.waitForSelector('#view-room:not([hidden])');
+  await closeAll(a);
+});
+
+await test('A Jam can be started while the database still has its old rules, and goes on when the new ones come', async () => {
+  // a separate database that starts with the rules from before Jams had an activity entry
+  const setRules = async (file) => {
+    const put = await fetch('http://127.0.0.1:9000/.settings/rules.json?ns=demo-old-default-rtdb', { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: fs.readFileSync(file) });
+    assert.equal(put.status, 200);
+  };
+  await fetch('http://127.0.0.1:9000/.json?ns=demo-old-default-rtdb', { method: 'DELETE', headers: { Authorization: 'Bearer owner' } });
+  await setRules('test/old-database.rules.json');
+  const useOld = (p) => p.route('**/jam/js/backend.js', async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, body: (await res.text()).replace('demo-jam-default-rtdb', 'demo-old-default-rtdb') });
+  });
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  await useOld(a); await useOld(b);
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(b, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 500, 'plays on A');
+  const act = await (await fetch(`http://127.0.0.1:9000/activity.json?ns=demo-old-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
+  assert.equal(act, null, 'the old rules really were in force');
+  // the new rules are published while the Jam is running: it carries on
+  await setRules('database.rules.json');
+  await addSong(a, 'fake:30000');
+  await waitFor(async () => (await order(b)).length === 2, 'songs can still be added');
+  await b.click('#btn-next');
+  await waitFor(async () => (await pb(a)).itemId === (await order(a))[1], 'and skipped');
+  await a.reload();
+  await a.waitForSelector('#view-room:not([hidden])');
+  assert.equal(await a.textContent('#room-code'), code, 'the Jam can be opened again');
+  await a.click('#btn-leave');
+  await a.waitForSelector('#view-home:not([hidden])');
+  assert.notEqual(await startJam(a, 'Ana'), code, 'new Jams start under the new rules');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Leaving works without internet, and another Jam can be started afterwards', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await a.ctx.setOffline(true);
+  await a.click('#btn-leave');
+  await waitFor(() => a.isVisible('#view-home'), 'home screen right away', 2000);
+  await a.ctx.setOffline(false);
+  await a.click('#btn-start');
+  await a.click('#btn-name');
+  await a.waitForSelector('#view-room:not([hidden])', { timeout: 20000 });
+  assert.notEqual(await a.textContent('#room-code'), code);
+  await addSong(a, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 0, 'plays');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Tapping Add twice adds the song once', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'https://youtu.be/dQw4w9WgXcQ');
+  await a.evaluate(() => { const f = document.getElementById('form-add'); f.requestSubmit(); f.requestSubmit(); });
+  await waitFor(async () => !(await a.evaluate(() => document.getElementById('dlg-add').open)), 'added');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'never gonna');
+  await a.click('#btn-add-submit');
+  await a.waitForSelector('#results li');
+  await a.evaluate(() => { const r = document.querySelector('#results li'); r.click(); r.click(); });
+  await sleep(1500);
+  assert.equal(await a.evaluate(() => window.__jam.room.queue.length), 2, 'one from the link, one from the search');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Position bar keeps moving after it was dragged back to where it started', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await startJam(a, 'Ana');
+  await addSong(a, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 1000, 'playing');
+  // what the browser sends for such a drag: "input" while moving, no "change" on letting go
+  await a.evaluate(() => {
+    const s = document.getElementById('seek');
+    s.value = '900'; s.dispatchEvent(new Event('input'));
+    s.dispatchEvent(new PointerEvent('pointerup'));
+  });
+  await waitFor(async () => Number(await a.inputValue('#seek')) < 600, 'bar follows the song again', 2000);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('A song removed while it starts elsewhere: the Jam continues with the one after it', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:60000', 'fake:60001', 'fake:60002']) await addSong(a, s);
+  await waitFor(async () => (await order(b)).length === 3, 'B has the queue');
+  const q = await order(a);
+  // B's removal and A's "Play now" cross: afterwards the shared state names a song that is gone
+  await a.evaluate(async (id) => {
+    const { room } = window.__jam;
+    const real = room.data.playback;
+    await room.playItem(id);
+    room.data.playback = real; // removeItem doesn't know yet that this song is playing
+    await room.removeItem(id);
+  }, q[1]);
+  await waitFor(async () => (await pb(b)).itemId === q[2], 'goes on with the next song, not from the top', 8000);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('A person taken off the list by a late disconnect comes back by themselves', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  const url = `http://127.0.0.1:9000/rooms/${code}/members.json?ns=demo-jam-default-rtdb`;
+  const members = async () => (await fetch(url, { headers: { Authorization: 'Bearer owner' } })).json();
+  await waitFor(members, 'listed');
+  await fetch(url, { method: 'DELETE', headers: { Authorization: 'Bearer owner' } });
+  await waitFor(async () => Object.values((await members()) || {}).some((m) => m.name === 'Ana'), 'listed again', 5000);
+  await a.click('#btn-leave');
+  await waitFor(async () => !(await members()), 'really gone after leaving', 5000);
+  await sleep(1000);
+  assert.equal(await members(), null, 'and stays gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Messages are shown above an open sheet, and old ones disappear', async () => {
+  const a = await phone('A', 'iPhone 15');
+  await startJam(a, 'Ana');
+  await a.click('#btn-invite');
+  await a.click('#btn-copy');
+  await waitFor(async () => (await a.textContent('#toast')) === 'Link copied', 'toast');
+  const onTop = await a.evaluate(() => {
+    const t = document.getElementById('toast');
+    const r = t.getBoundingClientRect();
+    return t.matches(':popover-open') && r.width > 50 && r.bottom < innerHeight && r.left > 0;
+  });
+  assert.ok(onTop, 'drawn in the top layer, inside the screen');
+  await a.screenshot({ path: '/tmp/shots/10-toast.png' });
+  await a.click('#dlg-invite [data-close]');
+  await waitFor(async () => !(await a.isVisible('#toast')), 'toast goes away');
+  // "Looking for the YouTube version" must not stay once its song is gone
+  await a.evaluate(() => { const { engine } = window.__jam; engine.needMatch = () => {}; });
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'tidal', ref: '1', title: 'x' }));
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('Looking for'), 'message');
+  await a.evaluate(() => { const { room } = window.__jam; return room.removeItem(room.queue[0].id); });
+  await waitFor(async () => !(await a.isVisible('#status')), 'message gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Songs removed by others during a drag: the dragged song lands where it was dropped', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:60000', 'fake:60001', 'fake:60002', 'fake:60003', 'fake:60004']) await addSong(a, s);
+  await waitFor(async () => (await order(b)).length === 5, 'queue');
+  const q = await order(a);
+  await a.evaluate(() => document.getElementById('queue').scrollIntoView({ block: 'center' }));
+  await sleep(100);
+  const h = await a.locator(`#queue li[data-id="${q[4]}"] .handle`).boundingBox();
+  const target = await a.locator('#queue li').nth(3).boundingBox();
+  const [x, y] = [h.x + h.width / 2, h.y + h.height / 2];
+  await a.mouse.move(x, y);
+  await a.mouse.down();
+  await a.mouse.move(x, y - 12);
+  await b.evaluate((id) => window.__jam.room.removeItem(id), q[1]);
+  await waitFor(async () => (await order(a)).length === 4, 'removal reached A');
+  await a.mouse.move(x, target.y + 6, { steps: 5 });
+  await a.mouse.up();
+  const want = [q[0], q[2], q[4], q[3]];
+  await waitFor(async () => JSON.stringify(await order(b)) === JSON.stringify(want), 'dropped between the right songs');
+  await waitFor(async () => JSON.stringify(await shown(a)) === JSON.stringify(want), 'the removed song is not shown any more');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Loading: something is shown at once, and a missing file is explained', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await a.route('**/jam/js/engine.js', (r) => r.abort());
+  await a.goto(BASE + Q);
+  await waitFor(async () => (await a.isVisible('#view-loading')) && (await a.textContent('#loading-text')).includes('couldn’t load'), 'explained');
+  await closeAll(a);
+});
+
+await test('After an update, a phone never mixes old and new files; the app opens offline', async () => {
+  // like GitHub Pages: the browser may reuse a file for 10 minutes without asking
+  let version = 'one';
+  const srv = http.createServer((req, res) => {
+    const p = new URL(req.url, 'http://x').pathname;
+    const type = { '.js': 'text/javascript' }[path.extname(p)] || 'text/html';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'max-age=600' });
+    if (p === '/sw.js') return res.end(fs.readFileSync('docs/sw.js'));
+    if (p === '/part.js') return res.end(`document.title = '${version}';`);
+    return res.end('<!doctype html><script>navigator.serviceWorker.register("sw.js")</script><script src="part.js"></script>');
+  });
+  await new Promise((r) => srv.listen(8099, '127.0.0.1', r));
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto('http://127.0.0.1:8099/');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await waitFor(() => page.evaluate(() => !!navigator.serviceWorker.controller), 'service worker in charge');
+  await page.goto('http://127.0.0.1:8099/?r=ABCDEF');
+  assert.equal(await page.title(), 'one');
+  version = 'two';
+  await page.goto('http://127.0.0.1:8099/?r=ABCDEF');
+  assert.equal(await page.title(), 'two', 'the new file right away');
+  const kept = await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async (k) => (await (await caches.open(k)).keys()).map((r) => r.url)))).flat());
+  assert.ok(!kept.some((u) => u.includes('?')), `no Jam codes in the offline store: ${kept}`);
+  await new Promise((r) => { srv.close(r); srv.closeAllConnections(); });
+  await page.goto('http://127.0.0.1:8099/?r=GHJKLM');
+  assert.equal(await page.title(), 'two', 'opens without a connection');
+  await context.close();
+});
+
+await test('Screenshots of every screen (visual check)', async () => {
+  const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
   await a.goto(BASE + Q);
   await a.waitForSelector('#view-home:not([hidden])');
   await a.screenshot({ path: '/tmp/shots/1-home.png' });
@@ -875,11 +1389,13 @@ await test('Screenshots of every screen (visual check)', async () => {
   await a.click('#dlg-invite [data-close]');
   await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
   await addSong(a, 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
-  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: 'A TIDAL song' });
+  await addSong(a, 'https://tidal.com/browse/track/77646169', { tidalTitle: SONG });
   await sleep(4000);
   await a.screenshot({ path: '/tmp/shots/5-room-playing.png' });
   await a.click('#btn-add');
   await a.screenshot({ path: '/tmp/shots/6-add.png' });
+  await a.fill('#add-input', 'https://tidal.com/browse/track/444');
+  await a.screenshot({ path: '/tmp/shots/6b-add-tidal.png' });
   await a.click('#dlg-add [data-close]');
   await a.click('#queue li >> nth=1');
   await sleep(300);
@@ -888,6 +1404,9 @@ await test('Screenshots of every screen (visual check)', async () => {
   await a.evaluate(() => window.__jam.room.next());
   await sleep(1500);
   await a.screenshot({ path: '/tmp/shots/8-spotify-connect.png' });
+  await a.evaluate(() => window.__jam.room.next());
+  await sleep(3500);
+  await a.screenshot({ path: '/tmp/shots/9-tidal.png' });
   noErrors(a);
   await closeAll(a);
 });

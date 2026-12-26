@@ -8,7 +8,11 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Jam">
-<meta name="description" content="Listen together, in sync. YouTube, Spotify and TIDAL.">
+<meta name="description" content="Hear the same music at the same moment as your friends, each on your own phone. Free, no account needed.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Jam: listen together, in sync">
+<meta property="og:description" content="Hear the same music at the same moment, each on your own phone. Tap to join. No account needed.">
+<meta property="og:image" content="https://golombajaja.github.io/jam/icons/icon-512.png">
 <title>Jam</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
@@ -18,21 +22,32 @@
 <body>
 <main id="app">
 
+  <section id="view-loading" class="view center">
+    <img class="logo" src="icons/icon-192.png" alt="" width="88" height="88">
+    <p id="loading-text" class="tagline">Connecting…</p>
+  </section>
+
   <section id="view-home" class="view center" hidden>
     <img class="logo" src="icons/icon-192.png" alt="" width="88" height="88">
     <h1>Jam</h1>
-    <p class="tagline">Listen together, in sync.</p>
+    <p class="tagline">Hear the same music at the same moment as your friends, each on your own phone.</p>
     <button id="btn-start" class="btn primary big" type="button">Start a Jam</button>
     <form id="form-join" class="join-row" autocomplete="off">
       <input id="join-code" inputmode="text" autocapitalize="characters" spellcheck="false" maxlength="6" placeholder="Code" aria-label="Jam code">
       <button class="btn" type="submit">Join</button>
     </form>
-    <p class="hint">Works with YouTube, Spotify and TIDAL.</p>
+    <ol class="steps">
+      <li>Tap <b>Start a Jam</b> and type your name. No account needed.</li>
+      <li>Tap <b>Invite</b> and send the link to your friends.</li>
+      <li>Add songs. They play on everyone’s phone together.</li>
+    </ol>
+    <button class="btn link" type="button" data-help>Which music works, and other help</button>
     <p id="setup-warning" class="warn" hidden>This copy of Jam isn't set up yet.</p>
   </section>
 
   <section id="view-name" class="view center" hidden>
     <h2 id="name-title">Join the Jam</h2>
+    <p id="name-intro" class="hint intro"></p>
     <form id="form-name" class="stack">
       <input id="name-input" maxlength="40" placeholder="Your name" autocomplete="nickname" aria-label="Your name" required>
       <button id="btn-name" class="btn primary big" type="submit">Join</button>
@@ -64,7 +79,7 @@
       </div>
       <div class="now-meta">
         <div id="now-title" class="now-title">Nothing playing</div>
-        <div id="now-sub" class="now-sub">Add a song to start the Jam</div>
+        <div id="now-sub" class="now-sub">Add a song and invite your friends</div>
       </div>
       <div class="progress">
         <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position" disabled>
@@ -91,17 +106,20 @@
 
     <div class="section-head">
       <h3>Queue</h3>
-      <button id="btn-spotify" class="chip spotify" type="button" hidden>Connect Spotify</button>
+      <div class="chips">
+        <button id="btn-spotify" class="chip spotify" type="button" hidden>Connect Spotify</button>
+        <button class="chip" type="button" data-help>Help</button>
+      </div>
     </div>
     <ol id="queue" class="queue"></ol>
-    <p id="queue-empty" class="hint center-text">No songs yet. Tap <b>Add song</b>.</p>
+    <p id="queue-empty" class="hint center-text">No songs yet.</p>
     <div class="fab-space"></div>
     <button id="btn-add" class="fab" type="button">+ Add song</button>
   </section>
 
   <dialog id="dlg-invite" class="sheet">
     <h3>Invite friends</h3>
-    <p class="hint">Scan the code or send the link. No account needed.</p>
+    <p class="hint">Send the link, or let a friend scan this with their camera. It opens in their browser, with nothing to install. Everyone in the Jam can add, skip and pause songs.</p>
     <div id="qr" class="qr" role="img" aria-label="QR code for the Jam link"></div>
     <div class="code-big" id="invite-code"></div>
     <div class="row">
@@ -115,16 +133,37 @@
     <h3>Add a song</h3>
     <form id="form-add" class="add-row" autocomplete="off">
       <input id="add-input" type="search" enterkeyhint="go" placeholder="Paste a link" aria-label="Paste a link or search">
-      <button class="btn primary" type="submit">Add</button>
+      <button id="btn-add-submit" class="btn primary" type="submit">Add</button>
     </form>
     <div id="tidal-extra" class="tidal-extra" hidden>
-      <input id="tidal-title" maxlength="120" placeholder="Song name (optional)" aria-label="TIDAL song name">
-      <input id="tidal-length" inputmode="numeric" maxlength="8" placeholder="Length, e.g. 3:45" aria-label="TIDAL song length">
-      <p id="tidal-hint" class="hint">Add the length shown in TIDAL and the Jam moves on to the next song by itself.</p>
+      <input id="tidal-title" maxlength="120" placeholder="Song – Artist" aria-label="Song and artist">
+      <p id="tidal-hint" class="hint"></p>
     </div>
     <p id="add-error" class="error" hidden></p>
     <p id="add-help" class="hint">In YouTube, Spotify or TIDAL tap <b>Share → Copy link</b>, then paste it here.</p>
     <ul id="results" class="results"></ul>
+    <button class="btn link close" type="button" data-close>Close</button>
+  </dialog>
+
+  <dialog id="dlg-help" class="sheet">
+    <h3 tabindex="-1" autofocus>Help</h3>
+    <h4>Which music works?</h4>
+    <dl class="services">
+      <dt><span class="badge youtube">YouTube</span></dt>
+      <dd>The easiest choice. Plays inside Jam for everyone, no account needed.</dd>
+      <dt><span class="badge spotify">Spotify</span></dt>
+      <dd id="help-spotify"></dd>
+      <dt><span class="badge tidal">TIDAL</span></dt>
+      <dd id="help-tidal"></dd>
+    </dl>
+    <h4>I hear nothing</h4>
+    <p>Tap <b>Start sound</b> if you see it, and turn up your phone’s volume. Some browsers wait for a tap before they play sound.</p>
+    <h4>The music stops</h4>
+    <p>Keep Jam open on your screen. Most phones stop YouTube when you lock the screen or switch to another app.</p>
+    <h4>We are not in sync</h4>
+    <p>Tap pause, then play. That lines everyone up again. A Bluetooth speaker or headphones can add a small delay.</p>
+    <h4>Something looks stuck</h4>
+    <p>Close the Jam page, then open the invite link again. You come back to the same Jam, and the songs are still there.</p>
     <button class="btn link close" type="button" data-close>Close</button>
   </dialog>
 
@@ -151,8 +190,16 @@
     <button class="btn link close" type="button" data-close>Cancel</button>
   </dialog>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="toast" popover="manual" role="status" aria-live="polite" hidden></div>
 </main>
+<script>
+// If a part of the app doesn't arrive, say so instead of "Connecting…" forever.
+addEventListener('error', (e) => {
+  if (e.target !== window && e.target.tagName !== 'SCRIPT') return;
+  const t = document.getElementById('loading-text');
+  t.textContent = 'Jam couldn’t load. Check your internet, then close this page and open it again.';
+}, true);
+</script>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>
