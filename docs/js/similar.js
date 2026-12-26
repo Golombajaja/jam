@@ -23,9 +23,13 @@ const ENOUGH = 15;       // fewer similar songs than this: also ask for similar 
 async function ask(url, params) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) for (const x of [v].flat()) q.append(k, x);
-  const r = await fetch(`${url}?${q}`, { signal: AbortSignal.timeout(20000) });
-  if (!r.ok) throw new Error(`ListenBrainz answered ${r.status}`);
-  return r.json();
+  const once = async () => {
+    const r = await fetch(`${url}?${q}`, { signal: AbortSignal.timeout(12000) });
+    if (!r.ok) throw new Error(`ListenBrainz answered ${r.status}`);
+    return r.json();
+  };
+  // It turns away requests now and then when many arrive at once: try again a moment later.
+  try { return await once(); } catch { await new Promise((resolve) => { setTimeout(resolve, 3000); }); return once(); }
 }
 
 const known = new Map(); // seed → its recording ids, as long as Jam is open
@@ -96,7 +100,7 @@ export async function findRecommended({ queue, removed = [] }) {
   const seeds = pickSeeds(queue);
   if (!seeds.length) return { songs: [], problem: 'nothing' };
   const { lists, ids } = await similarSongs(seeds);
-  if (new Set(lists.flatMap((l) => l.songs.map((s) => s.mbid))).size < ENOUGH && ids.length) lists.push(...await songsOfSimilarArtists(ids));
+  if (new Set(lists.flatMap((l) => l.songs.map((s) => s.mbid))).size < ENOUGH && ids.length) lists.push(...await songsOfSimilarArtists(ids).catch(() => []));
 
   const played = queue.map(songOf);
   const ranked = rankSongs(lists, { avoid: [...played, ...removed.map(songOf)] });
@@ -107,7 +111,7 @@ export async function findRecommended({ queue, removed = [] }) {
   let failure = null;
   const tried = new Set(queue.map((q) => q.ref));
   const take = (s) => { if (s && !tried.has(s.ref) && songs.length < WANTED) { tried.add(s.ref); songs.push(s); } };
-  const details = await detailsOf(order.map((s) => s.mbid));
+  const details = await detailsOf(order.map((s) => s.mbid)).catch(() => ({})); // the names alone are enough to go on
   for (let i = 0; i < order.length && songs.length < WANTED; i += AT_ONCE) {
     const some = order.slice(i, i + AT_ONCE).map((s) => describe(s, details[s.mbid]));
     const found = await Promise.all(some.map((s) => fromOwnChannel(s).catch((e) => { failure = e; return null; })));
