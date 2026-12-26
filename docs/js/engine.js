@@ -1,6 +1,6 @@
 // Keeps this phone's player in line with the shared timeline.
 import { serverNow } from './backend.js';
-import { expectedPosition } from './timeline.js';
+import { expectedPosition, loopOf } from './timeline.js';
 import { spotifyPlayableHere } from './spotifyAuth.js';
 
 const TICK_MS = 500;
@@ -64,7 +64,7 @@ export class Engine {
     this.note = note;
     if (can.ok) {
       try {
-        Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
+        Promise.resolve(src.sync({ ...play, round: pb.round || 0 }, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
       } catch (e) {
         console.warn('sync failed', e);
       }
@@ -77,13 +77,13 @@ export class Engine {
     // this phone can't play the song (e.g. no Spotify) or missed the "ended" event.
     const key = `${item.id}:${pb.rev}`;
     if (pb.playing && item.durationMs && expected >= item.durationMs + END_GRACE_MS && this.advancedFor !== key) {
-      this.moveOn(key, item.id);
+      this.moveOn(key, () => this.room.songEnded(item.id, pb.rev));
     }
   }
 
-  moveOn(key, itemId) {
+  moveOn(key, change) {
     this.advancedFor = key;
-    this.room.advanceFrom(itemId).catch((e) => {
+    change().catch((e) => {
       console.warn('could not move on', e);
       setTimeout(() => { if (this.advancedFor === key) this.advancedFor = ''; }, 3000); // try again
     });
@@ -95,7 +95,7 @@ export class Engine {
     if (!pb?.itemId || pb.ended) { this.missing = null; return; }
     const key = `${pb.itemId}:${pb.rev}`;
     if (this.missing?.key !== key) this.missing = { key, since: Date.now() };
-    else if (Date.now() - this.missing.since > MISSING_MS && this.advancedFor !== key) this.moveOn(key, pb.itemId);
+    else if (Date.now() - this.missing.since > MISSING_MS && this.advancedFor !== key) this.moveOn(key, () => this.room.advanceFrom(pb.itemId));
   }
 
   // Decides how this phone plays the item. A Spotify song on a phone without
@@ -159,16 +159,19 @@ export class Engine {
 
   // The Spotify songs that directly follow this one in the queue. They are handed to
   // the Spotify app together, so it plays on by itself even when Jam is asleep in the
-  // background (screen locked), and every phone stays on the same song.
+  // background (screen locked), and every phone stays on the same song. A looping song is
+  // handed over as often as it repeats.
   followingSpotify(item) {
+    const MAX = 24;
     const q = this.room.queue;
-    const out = [];
-    for (let i = q.findIndex((x) => x.id === item.id) + 1; i < q.length && out.length < 24; i++) {
+    const repeats = (x) => ({ once: 1, forever: MAX }[loopOf(this.room.data.playback, x.id)] || 0);
+    const out = Array(repeats(item)).fill(item.ref);
+    for (let i = q.findIndex((x) => x.id === item.id) + 1; i < q.length && out.length < MAX; i++) {
       if (q[i].unplayable) continue;
       if (q[i].source !== 'spotify') break;
-      out.push(q[i].ref);
+      out.push(...Array(1 + repeats(q[i])).fill(q[i].ref));
     }
-    return out;
+    return out.slice(0, MAX);
   }
 
   // A tap anywhere in Jam: let the YouTube player use it to start sound if it is waiting.
@@ -184,7 +187,7 @@ export class Engine {
     // Only trust "ended" near the real end, not after a stray stop.
     const expected = expectedPosition(pb, serverNow());
     if (item.durationMs ? expected < item.durationMs - 5000 : expected < 5000) return;
-    this.moveOn(key, itemId);
+    this.moveOn(key, () => this.room.songEnded(itemId, pb.rev));
   }
 
   switchTo(name) {

@@ -1,9 +1,12 @@
 // Pure helpers for the shared playback timeline. No I/O, so they are unit-tested.
 //
-// playback = { itemId, playing, positionMs, at, rev, ended }
+// playback = { itemId, playing, positionMs, at, rev, ended, loops, round }
 //   positionMs: position at server time `at`.
 //   at may lie in the future: playback then starts at that moment, which gives
 //   every phone time to buffer, and shows a countdown before it.
+//   loops: { itemId: 'once' | 'forever' }, the songs that repeat. Kept here and not on the song,
+//   so that using up a 'once' and restarting the song are one change that can't happen twice.
+//   round: how many times the current song has repeated already.
 
 export const START_LEAD_MS = 1500;   // delay before a newly started song begins
 export const PREV_RESTART_MS = 3000; // "previous" restarts the song after this point
@@ -107,6 +110,54 @@ export function advance(pb, queue, fromItemId, serverNow, by) {
   }
   if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by);
   return { ...pb, playing: false, positionMs: 0, at: serverNow, ended: true, rev: (pb.rev || 0) + 1, by };
+}
+
+// --- looping a song
+
+export const loopOf = (pb, itemId) => pb?.loops?.[itemId] || null;
+export const loopsForever = (pb) => !!pb?.itemId && !pb.ended && loopOf(pb, pb.itemId) === 'forever';
+
+// What the loop button does next: off → once → forever → off.
+export const nextLoop = (loop) => (!loop ? 'once' : loop === 'once' ? 'forever' : null);
+
+export function setLoop(pb, itemId, loop) {
+  if (!pb || loopOf(pb, itemId) === loop) return null;
+  const loops = { ...pb.loops };
+  if (loop) loops[itemId] = loop; else delete loops[itemId];
+  return { ...pb, loops };
+}
+
+// Every change of the playback goes through this: the loop settings are kept, except that a
+// song which is left (skipped, or its queue ended) starts without a loop the next time.
+export function carryLoops(pb, out) {
+  if (!out) return out;
+  const { loops: kept = pb?.loops, ...rest } = out;
+  const loops = { ...kept };
+  if (pb?.itemId && (out.itemId !== pb.itemId || out.ended)) delete loops[pb.itemId];
+  return Object.keys(loops).length ? { ...rest, loops } : rest;
+}
+
+// The song played to its end: repeat it if it loops, otherwise go on. A repeat keeps the same
+// itemId, so `rev` tells whether another phone has reported this same end already.
+export function songEnded(pb, queue, itemId, rev, serverNow, by) {
+  if (!pb || pb.itemId !== itemId || pb.rev !== rev) return null;
+  const loop = loopOf(pb, itemId);
+  const cur = queue.find((q) => q.id === itemId);
+  if (!loop || !cur || cur.unplayable) return advance(pb, queue, itemId, serverNow, by);
+  let at = serverNow + START_LEAD_MS;
+  let rounds = 1;
+  if (pb.playing && cur.durationMs) {
+    // As in advance(): nobody had the Jam open, so the song has been repeating since then.
+    const late = serverNow - (pb.at + cur.durationMs - (pb.positionMs || 0));
+    if (late > LATE_MS) {
+      const missed = loop === 'forever' ? Math.floor(late / cur.durationMs) : 0;
+      rounds += missed;
+      at = serverNow - late + missed * cur.durationMs;
+    }
+  }
+  // No `by`: Next pressed during the countdown is meant for this song, not for the one before.
+  const again = { ...startItem(itemId, serverNow, pb.rev, null), at, round: (pb.round || 0) + rounds, loops: pb.loops };
+  return loop === 'once' ? setLoop(again, itemId, null) : again;
 }
 
 export function previous(pb, queue, serverNow, by) {

@@ -90,6 +90,17 @@ await test('Unknown fields are refused at every level', async () => {
   await refused(set(ref(db, `rooms/${room}/queue/a`), { ...song, title: 'x'.repeat(201) }), 'over-long title');
 });
 
+await test('Loops: only "once" and "forever" can be stored', async () => {
+  const pb = { itemId: 'a', playing: true, positionMs: 0, at: 1, rev: 1 };
+  const put = (x) => set(ref(db, `rooms/${room}/playback`), { ...pb, ...x });
+  await allowed(put({ loops: { a: 'once', b: 'forever' }, round: 2 }));
+  await allowed(put({}));
+  await refused(put({ loops: { a: 'twice' } }), 'an unknown loop');
+  await refused(put({ loops: { a: { x: 1 } } }), 'more than a loop');
+  await refused(put({ loops: 'once' }), 'loops without a song');
+  await refused(put({ round: 'x' }), 'a round that is no number');
+});
+
 await test('Other people, deleting playback, or wiping an active Jam are refused', async () => {
   await refused(set(ref(db, `rooms/${room}/members/someone-else`), { name: 'Bob' }), 'writing another member');
   await refused(remove(ref(db, `rooms/${room}/playback`)), 'deleting playback');

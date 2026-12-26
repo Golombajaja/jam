@@ -235,7 +235,7 @@ export class Room {
   // Runs a timeline transition atomically, so two phones pressing at once stay consistent.
   async transition(fn) {
     const res = await runTransaction(this.r('playback'), (pb) => {
-      const out = fn(pb, serverNow());
+      const out = T.carryLoops(pb, fn(pb, serverNow()));
       return out === null ? undefined : out;
     });
     return res.committed;
@@ -285,6 +285,7 @@ export class Room {
   async removeItem(id) {
     if (this.data.playback?.itemId === id) await this.advanceFrom(id);
     await remove(this.r(`queue/${id}`));
+    if (T.loopOf(this.data.playback, id)) await this.setLoop(id, null);
   }
 
   playItem(id) {
@@ -325,6 +326,15 @@ export class Room {
       }
       return T.advance(pb, queue, itemId, now, uid);
     });
+  }
+
+  // The song played to its end (in the playback with this `rev`): it repeats if it loops.
+  songEnded(itemId, rev) {
+    return this.transition((pb, now) => T.songEnded(pb, this.queue, itemId, rev, now, uid));
+  }
+
+  setLoop(itemId, loop) {
+    return this.transition((pb) => T.setLoop(pb, itemId, loop));
   }
 
   async markUnplayable(itemId, reason) {

@@ -72,7 +72,9 @@ async function simPhone({ seed, latency, quantize = 0, songs, hidden = false, jo
     itemById: (id) => queue.find((q) => q.id === id) || null,
     fillMeta: (id, m) => { const q = room.itemById(id); for (const k of Object.keys(m)) q[k] ??= m[k]; },
     set: (pb) => { if (pb) { room.data.playback = pb; engine.tick(); } },
-    advanceFrom: async (id) => { room.set(T.advance(room.data.playback, queue, id, now)); return true; },
+    change: async (out) => { room.set(T.carryLoops(room.data.playback, out)); return true; },
+    advanceFrom: (id) => room.change(T.advance(room.data.playback, queue, id, now)),
+    songEnded: (id, rev) => room.change(T.songEnded(room.data.playback, queue, id, rev, now)),
   };
   let engine;
   const mount = { hidden: true, replaceChildren() {} };
@@ -236,5 +238,31 @@ for (const [name, opts, firstMax, laterMax] of PHONES) {
   await run(4000);
   assert.equal(p.room.data.playback.itemId, 's1');
   p.engine.destroy();
+}
+// A looping song: every repeat starts like a new song, in sync, also on a locked phone.
+for (const [name, opts, max] of [
+  ['fast phone', { latency: 120 }, 60],
+  ['slow Android phone, coarse clock', { latency: 900, quantize: 0.25 }, 250],
+  ['screen locked', { latency: 120, hidden: true }, 60],
+]) {
+  const off = [];
+  for (let seed = 1; seed <= 40; seed++) {
+    const p = await simPhone({ seed, songs: ['bbbbbbbbbbb', 'LONGLONGLON'], ...opts }); // 20 s
+    p.room.change(T.setLoop(p.room.data.playback, 's0', 'forever'));
+    await run(6000);
+    for (let round = 1; round <= 3; round++) {
+      while ((p.room.data.playback.round || 0) < round) await run(200);
+      await run(8000);
+      assert.deepEqual([p.room.data.playback.itemId, p.room.data.playback.round, window.__yt.getPlayerState()], ['s0', round, 1], `${name}: repeats`);
+      off.push(p.off());
+    }
+    p.room.change(T.setLoop(p.room.data.playback, 's0', null));
+    await run(20000);
+    assert.equal(p.room.data.playback.itemId, 's1', 'loop off: goes on after this round');
+    assert.ok(!window.__yt.calls.some((c) => c.startsWith('rate:')), 'speed never changed');
+    p.engine.destroy();
+  }
+  const m = report(`repeats, ${name}`, off);
+  assert.ok(Math.max(...m) <= max, `${name}: a repeat was off by ${Math.max(...m)} ms`);
 }
 console.log('sync: all passed');

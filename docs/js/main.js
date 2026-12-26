@@ -5,7 +5,7 @@ import {
   initBackend, backendConfigured, createRoom, roomExists, Room, serverNow, myUid, onConnectionChange, CODE_RE,
 } from './backend.js';
 import { parseLink, tidalUrl } from './links.js';
-import { expectedPosition } from './timeline.js';
+import { expectedPosition, loopOf, nextLoop } from './timeline.js';
 import { Engine } from './engine.js';
 import {
   lookup, search, searchAvailable, findYouTubeMatch, matchFor, knownTidal, tidalNeedsName, forgetTidal, youtubeSearchesUsedUp, searchesBackAt,
@@ -418,6 +418,7 @@ function renderQueue() {
     const s = document.createElement('div');
     s.className = 'qsub';
     s.textContent = it.unplayable ? `Can't play: ${it.unplayable}` : [it.artist, it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+    s.prepend(badgeEl(it.source));
     text.append(t, s);
     const handle = document.createElement('button');
     handle.type = 'button';
@@ -427,10 +428,44 @@ function renderQueue() {
     handle.addEventListener('pointerdown', (e) => startDrag(e, li, handle));
     handle.addEventListener('click', (e) => e.stopPropagation());
     handle.addEventListener('contextmenu', (e) => e.preventDefault());
-    li.append(text, badgeEl(it.source), handle);
+    li.append(text);
+    if (!it.unplayable) li.append(loopEl(it));
+    li.append(handle);
     li.addEventListener('click', () => openItemMenu(it.id));
     return li;
   }));
+}
+
+const LOOP_ARROWS = 'M7 8h11v3l4-4-4-4v3H5v6h2zM17 16H6v-3l-4 4 4 4v-3h13v-6h-2z';
+const LOOP_INSIDE = {
+  once: '<path d="M10.7 10.7l1.7-1.1v5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  forever: '<path d="M12 12c-.9-1.3-1.6-1.8-2.4-1.8a1.8 1.8 0 000 3.6c.8 0 1.5-.5 2.4-1.8s1.6-1.8 2.4-1.8a1.8 1.8 0 010 3.6c-.8 0-1.5-.5-2.4-1.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+};
+const LOOP_LABEL = { once: 'Loop: once more', forever: 'Loop: forever' };
+const LOOP_TOAST = { once: 'Plays one more time', forever: 'Repeats until you turn it off or skip it' };
+
+// The loop button of a song: off → once more (1) → forever (∞) → off, the same for everyone.
+function loopEl(it) {
+  const loop = loopOf(room.data.playback, it.id);
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = loop ? 'loop on' : 'loop';
+  b.dataset.loop = loop || 'off';
+  b.setAttribute('aria-label', LOOP_LABEL[loop] || 'Loop: off');
+  b.innerHTML = `<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="${LOOP_ARROWS}" fill="currentColor"/>${LOOP_INSIDE[loop] || ''}</svg>`;
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = nextLoop(loop);
+    room.setLoop(it.id, next).then(() => toast(LOOP_TOAST[next] || 'Loop off'), (err) => {
+      console.warn(err);
+      // The database still has the rules from before there were loops.
+      const oldRules = /permission[_ ]denied/i.test(`${err?.code} ${err?.message}`);
+      toast(oldRules
+        ? 'Looping isn’t switched on yet. Whoever set up Jam still has to publish its new database rules.'
+        : 'That didn’t work. Check your internet and try again.', 5000);
+    });
+  });
+  return b;
 }
 
 // Drag a song by its handle (≡). The song follows the finger, the others make room, and on
