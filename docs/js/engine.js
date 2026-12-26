@@ -42,7 +42,11 @@ export class Engine {
     if (!item) { this.switchTo(null); return; }
     const { name, play, can, note } = this.route(item);
     const src = this.sources[name];
-    if (!src) { this.switchTo(null); return; }
+    if (!src) {
+      this.switchTo(null);
+      this.onStatus(can.ok ? null : can);
+      return;
+    }
     this.switchTo(name);
     const expected = expectedPosition(pb, serverNow());
     this.blockStatus = can.ok ? null : can;
@@ -63,7 +67,21 @@ export class Engine {
 
   // Decides how this phone plays the item. A Spotify song on a phone without
   // Spotify Premium plays its matching YouTube version instead, on the same timeline.
+  // A TIDAL song does so on every phone: TIDAL doesn't let other apps control its app, and
+  // its developer player only plays 30-second previews.
   route(item) {
+    if (item.source === 'tidal') {
+      if (item.ytMatch && item.ytMatch !== 'none') {
+        return {
+          name: 'youtube',
+          play: { ...item, ref: item.ytMatch },
+          can: { ok: true },
+          note: { kind: 'tidal-youtube', text: 'Playing the YouTube version of this TIDAL song.' },
+        };
+      }
+      this.needMatch(item); // finds a version, or skips the song
+      return { name: null, play: item, can: { ok: false, kind: 'tidal-nomatch', text: 'Looking for the YouTube version of this song…' }, note: null };
+    }
     if (item.source !== 'spotify' || spotifyPlayableHere()) {
       const src = this.sources[item.source];
       const play = item.source === 'spotify' ? { ...item, next: this.followingSpotify(item) } : item;

@@ -157,7 +157,7 @@ export class Room {
     await set(newRef, clean);
     // Nothing playing (new Jam, or the queue had ended)? Start the new song.
     await this.transition((pb, now) =>
-      (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid, T.leadFor(item)) : null));
+      (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid) : null));
     return newRef.key;
   }
 
@@ -189,7 +189,7 @@ export class Room {
   }
 
   playItem(id) {
-    return this.transition((pb, now) => T.startItem(id, now, pb?.rev || 0, uid, T.leadFor(this.itemById(id))));
+    return this.transition((pb, now) => T.startItem(id, now, pb?.rev || 0, uid));
   }
 
   togglePlay() {

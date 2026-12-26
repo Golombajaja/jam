@@ -40,7 +40,7 @@ export async function installYouTubeData(context, calls = []) {
 // sound starts (iPhone autoplay rules); NOEMBEDxxxx returns error 150.
 export const YT_MOCK = `
 (() => {
-  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120 };
+  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120, TOPICAUDIO1: 30 };
   const S = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
   class Player {
     constructor(el, opts) {

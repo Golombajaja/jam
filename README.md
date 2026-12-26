@@ -7,10 +7,11 @@ the same moment, wherever they are. Friends join with a link or QR code, no acco
 |---------|--------------|-------|
 | YouTube | Inside Jam, kept in sync automatically | Nothing |
 | Spotify | Jam remote-controls each person's own Spotify app and keeps it in sync | Spotify Premium; each listener's email added to the Spotify app (max 5, Spotify's rule) |
-| TIDAL   | Each person presses play in TIDAL when Jam's countdown ends | TIDAL subscription |
+| TIDAL   | Its YouTube version plays inside Jam on every phone, kept in sync automatically | The song's name, typed when adding the link; a YouTube Data API key |
 
 TIDAL can't be controlled by other apps, and its developer player only plays 30-second previews,
-which is why TIDAL songs use a countdown.
+which is why TIDAL songs play as their YouTube version. TIDAL links don't reveal the song's name
+to a website either, so it is typed once; each phone remembers it for 30 days.
 
 ## How it works
 
@@ -20,7 +21,7 @@ which is why TIDAL songs use a countdown.
   `at` the song was at `positionMs`." Every phone computes where the song should be now
   from Firebase's server clock and nudges its own player if it is off. Changes are made in
   transactions, so two people pressing Next at once skip one song.
-- New songs start 1.5 s in the future (15 s for TIDAL), so every phone can buffer and starts together.
+- New songs start 1.5 s in the future, so every phone can buffer and starts together.
 
 ## Setup
 
