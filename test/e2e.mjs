@@ -2,11 +2,17 @@
 // Firebase emulator, with YouTube and Spotify replaced by mocks (test/mocks.mjs).
 import { chromium, devices } from 'playwright';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import { testConfig, YT_MOCK, SpotifyMock, PNG, installYouTubeData } from './mocks.mjs';
 
-const BASE = 'http://127.0.0.1:8080/jam/';
+const BASE = process.env.BASE || 'http://127.0.0.1:8080/jam/';
 const Q = '?test=1&emu=127.0.0.1:9000';
 const only = process.argv[2];
+// SHARD=1/3 runs every third test, so that three runs side by side cover them all.
+const [shard, shards] = (process.env.SHARD || '').split('/').map(Number);
+let testNo = 0;
 let failures = 0;
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
 
@@ -96,6 +102,7 @@ async function offsets(phones, getPos = fakePos) {
 
 async function test(name, fn) {
   if (only && !name.toLowerCase().includes(only.toLowerCase())) return;
+  if (shards && testNo++ % shards !== shard - 1) return;
   const t0 = Date.now();
   try {
     await fn();
@@ -142,6 +149,31 @@ await test('Start, invite by link, join, presence', async () => {
   await waitFor(async () => (await a.textContent('#member-count')) === '1', 'A sees 1 person after B left');
   noErrors(a);
   await closeAll(a);
+});
+
+await test('Starting a Jam deletes Jams unused for more than 40 days, and only those', async () => {
+  // Seeded with admin rights (the emulator accepts "Bearer owner"), so the rules are bypassed here.
+  const admin = (path, value) => fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, {
+    method: value === null ? 'DELETE' : 'PUT', headers: { Authorization: 'Bearer owner' }, body: value === null ? undefined : JSON.stringify(value),
+  });
+  const read = async (path) => (await fetch(`http://127.0.0.1:9000/${path}.json?ns=demo-jam-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const seeds = { STALE2: 41, FRESH3: 39 };
+  for (const [c, days] of Object.entries(seeds)) {
+    await admin(`rooms/${c}`, { meta: { createdAt: now - 60 * DAY, createdBy: 'x' }, queue: { s1: { source: 'youtube', ref: 'abc', order: 1 } } });
+    await admin(`activity/${c}`, now - days * DAY);
+  }
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await waitFor(async () => (await read('rooms/STALE2')) === null, 'the 41-day-old Jam is deleted', 5000);
+  assert.equal(await read('activity/STALE2'), null, 'its activity entry is deleted too');
+  assert.ok(await read('rooms/FRESH3'), 'the 39-day-old Jam is kept');
+  assert.ok(await read(`activity/${code}`), 'the new Jam has an activity entry');
+  noErrors(a);
+  await closeAll(a);
+  await admin('rooms/FRESH3', null);
+  await admin('activity/FRESH3', null);
 });
 
 await test('Join with typed code, wrong code, remembered name on reload', async () => {
@@ -454,11 +486,17 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   // First song: each phone learns its own start delay.
   await addSong(a, 'https://youtu.be/aaaaaaaaaaa');
   await addSong(a, 'https://youtu.be/LONGLONGLON');
-  const ytPos = (p) => p.evaluate(() => window.__yt.getCurrentTime() * 1000);
+  // Where the sound really is, read together with the shared position. The slow phone's own
+  // clock only moves every 250 ms, so asking that would add up to 250 ms of measuring error.
+  const offs = (phones) => Promise.all(phones.map((p) => p.evaluate(() => {
+    const { room, serverNow } = window.__jam;
+    const b = room.data.playback;
+    return Math.round(window.__yt._now() * 1000 - (b.positionMs + serverNow() - b.at));
+  })));
   const q = await a.evaluate(() => window.__jam.room.queue.map((x) => x.id));
   // each new song lines every phone up once, in its first seconds
-  await waitFor(async () => (await expected(a)) > 5000, 'first song 5 s in', 15000);
-  const first = (await offsets([a, b], ytPos)).map(Math.abs);
+  await waitFor(async () => (await expected(a)) > 7000, 'first song 7 s in', 15000);
+  const first = (await offs([a, b])).map(Math.abs);
   console.log(`   first song after its start check: ${first} ms`);
   assert.ok(Math.max(...first) <= 300, `first song lined up at its start: ${first}`);
   await waitFor(async () => (await pb(a)).itemId === q[1] && (await expected(a)) > 0, 'second song started', 25000);
@@ -467,7 +505,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   let worst = 0;
   for (let i = 0; i < 20; i++) {
     await sleep(500);
-    worst = Math.max(worst, ...(await offsets([a, b], ytPos)).map(Math.abs));
+    worst = Math.max(worst, ...(await offs([a, b])).map(Math.abs));
   }
   const seeksAfter = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   const extraSeeks = seeksAfter.map((x, i) => x - seeksBefore[i]);
@@ -481,7 +519,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   await sleep(7000);
   const s2 = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.seeks || 0)));
   assert.ok(s2[1] - seeksAfter[1] <= 2, `resume used ${s2[1] - seeksAfter[1]} seeks on the slow phone`);
-  const off = (await offsets([a, b], ytPos)).map(Math.abs);
+  const off = (await offs([a, b])).map(Math.abs);
   assert.ok(Math.max(...off) <= 450, `after resume ${off}`);
   const rateCalls = await Promise.all([a, b].map((p) => p.evaluate(() => window.__yt.calls.filter((c) => c.startsWith('rate:')).length)));
   assert.deepEqual(rateCalls, [0, 0], 'playback speed never changed');
@@ -495,7 +533,7 @@ await test('YouTube stays smooth on a slow Android phone: no repeated seeking, t
   await a.evaluate(() => window.__jam.room.seekTo(60000));
   await sleep(300);
   await b.evaluate(() => { const y = window.__yt; y.base = Math.max(0, y._now() - 31); y.since = performance.now(); });
-  await waitFor(async () => Math.abs((await offsets([b], ytPos))[0]) < 600, 'pulled back after 30+ s apart', 12000);
+  await waitFor(async () => Math.abs((await offs([b]))[0]) < 600, 'pulled back after 30+ s apart', 12000);
   noErrors(a, b);
   await closeAll(a, b);
 });
@@ -1075,6 +1113,206 @@ await test('No connection when starting: clear message, trying again works', asy
   await a.click('#btn-name');
   await a.waitForSelector('#view-room:not([hidden])');
   await closeAll(a);
+});
+
+await test('A Jam can be started while the database still has its old rules', async () => {
+  // a separate database that has the rules from before Jams had an activity entry
+  const old = { rules: { rooms: { $code: { '.read': 'auth != null', '.write': 'auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)' } } } };
+  const put = await fetch('http://127.0.0.1:9000/.settings/rules.json?ns=demo-old-default-rtdb', { method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: JSON.stringify(old) });
+  assert.equal(put.status, 200);
+  const useOld = (p) => p.route('**/jam/js/backend.js', async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, body: (await res.text()).replace('demo-jam-default-rtdb', 'demo-old-default-rtdb') });
+  });
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  await useOld(a); await useOld(b);
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(b, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 500, 'plays on A');
+  const act = await (await fetch(`http://127.0.0.1:9000/activity.json?ns=demo-old-default-rtdb`, { headers: { Authorization: 'Bearer owner' } })).json();
+  assert.equal(act, null, 'the old rules really were in force');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Leaving works without internet, and another Jam can be started afterwards', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  await a.ctx.setOffline(true);
+  await a.click('#btn-leave');
+  await waitFor(() => a.isVisible('#view-home'), 'home screen right away', 2000);
+  await a.ctx.setOffline(false);
+  await a.click('#btn-start');
+  await a.click('#btn-name');
+  await a.waitForSelector('#view-room:not([hidden])', { timeout: 20000 });
+  assert.notEqual(await a.textContent('#room-code'), code);
+  await addSong(a, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 0, 'plays');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Tapping Add twice adds the song once', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'https://youtu.be/dQw4w9WgXcQ');
+  await a.evaluate(() => { const f = document.getElementById('form-add'); f.requestSubmit(); f.requestSubmit(); });
+  await waitFor(async () => !(await a.evaluate(() => document.getElementById('dlg-add').open)), 'added');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'never gonna');
+  await a.click('#btn-add-submit');
+  await a.waitForSelector('#results li');
+  await a.evaluate(() => { const r = document.querySelector('#results li'); r.click(); r.click(); });
+  await sleep(1500);
+  assert.equal(await a.evaluate(() => window.__jam.room.queue.length), 2, 'one from the link, one from the search');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Position bar keeps moving after it was dragged back to where it started', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await startJam(a, 'Ana');
+  await addSong(a, 'fake:20000');
+  await waitFor(async () => (await expected(a)) > 1000, 'playing');
+  // what the browser sends for such a drag: "input" while moving, no "change" on letting go
+  await a.evaluate(() => {
+    const s = document.getElementById('seek');
+    s.value = '900'; s.dispatchEvent(new Event('input'));
+    s.dispatchEvent(new PointerEvent('pointerup'));
+  });
+  await waitFor(async () => Number(await a.inputValue('#seek')) < 600, 'bar follows the song again', 2000);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('A song removed while it starts elsewhere: the Jam continues with the one after it', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:60000', 'fake:60001', 'fake:60002']) await addSong(a, s);
+  await waitFor(async () => (await order(b)).length === 3, 'B has the queue');
+  const q = await order(a);
+  // B's removal and A's "Play now" cross: afterwards the shared state names a song that is gone
+  await a.evaluate(async (id) => {
+    const { room } = window.__jam;
+    const real = room.data.playback;
+    await room.playItem(id);
+    room.data.playback = real; // removeItem doesn't know yet that this song is playing
+    await room.removeItem(id);
+  }, q[1]);
+  await waitFor(async () => (await pb(b)).itemId === q[2], 'goes on with the next song, not from the top', 8000);
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('A person taken off the list by a late disconnect comes back by themselves', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const code = await startJam(a, 'Ana');
+  const url = `http://127.0.0.1:9000/rooms/${code}/members.json?ns=demo-jam-default-rtdb`;
+  const members = async () => (await fetch(url, { headers: { Authorization: 'Bearer owner' } })).json();
+  await waitFor(members, 'listed');
+  await fetch(url, { method: 'DELETE', headers: { Authorization: 'Bearer owner' } });
+  await waitFor(async () => Object.values((await members()) || {}).some((m) => m.name === 'Ana'), 'listed again', 5000);
+  await a.click('#btn-leave');
+  await waitFor(async () => !(await members()), 'really gone after leaving', 5000);
+  await sleep(1000);
+  assert.equal(await members(), null, 'and stays gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Messages are shown above an open sheet, and old ones disappear', async () => {
+  const a = await phone('A', 'iPhone 15');
+  await startJam(a, 'Ana');
+  await a.click('#btn-invite');
+  await a.click('#btn-copy');
+  await waitFor(async () => (await a.textContent('#toast')) === 'Link copied', 'toast');
+  const onTop = await a.evaluate(() => {
+    const t = document.getElementById('toast');
+    const r = t.getBoundingClientRect();
+    return t.matches(':popover-open') && r.width > 50 && r.bottom < innerHeight && r.left > 0;
+  });
+  assert.ok(onTop, 'drawn in the top layer, inside the screen');
+  await a.screenshot({ path: '/tmp/shots/10-toast.png' });
+  await a.click('#dlg-invite [data-close]');
+  await waitFor(async () => !(await a.isVisible('#toast')), 'toast goes away');
+  // "Looking for the YouTube version" must not stay once its song is gone
+  await a.evaluate(() => { const { engine } = window.__jam; engine.needMatch = () => {}; });
+  await a.evaluate(() => window.__jam.room.addItem({ source: 'tidal', ref: '1', title: 'x' }));
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('Looking for'), 'message');
+  await a.evaluate(() => { const { room } = window.__jam; return room.removeItem(room.queue[0].id); });
+  await waitFor(async () => !(await a.isVisible('#status')), 'message gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Songs removed by others during a drag: the dragged song lands where it was dropped', async () => {
+  const a = await phone('A', 'iPhone 15');
+  const b = await phone('B', 'Pixel 7');
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  for (const s of ['fake:60000', 'fake:60001', 'fake:60002', 'fake:60003', 'fake:60004']) await addSong(a, s);
+  await waitFor(async () => (await order(b)).length === 5, 'queue');
+  const q = await order(a);
+  await a.evaluate(() => document.getElementById('queue').scrollIntoView({ block: 'center' }));
+  await sleep(100);
+  const h = await a.locator(`#queue li[data-id="${q[4]}"] .handle`).boundingBox();
+  const target = await a.locator('#queue li').nth(3).boundingBox();
+  const [x, y] = [h.x + h.width / 2, h.y + h.height / 2];
+  await a.mouse.move(x, y);
+  await a.mouse.down();
+  await a.mouse.move(x, y - 12);
+  await b.evaluate((id) => window.__jam.room.removeItem(id), q[1]);
+  await waitFor(async () => (await order(a)).length === 4, 'removal reached A');
+  await a.mouse.move(x, target.y + 6, { steps: 5 });
+  await a.mouse.up();
+  const want = [q[0], q[2], q[4], q[3]];
+  await waitFor(async () => JSON.stringify(await order(b)) === JSON.stringify(want), 'dropped between the right songs');
+  await waitFor(async () => JSON.stringify(await shown(a)) === JSON.stringify(want), 'the removed song is not shown any more');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Loading: something is shown at once, and a missing file is explained', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await a.route('**/jam/js/engine.js', (r) => r.abort());
+  await a.goto(BASE + Q);
+  await waitFor(async () => (await a.isVisible('#view-loading')) && (await a.textContent('#loading-text')).includes('couldn’t load'), 'explained');
+  await closeAll(a);
+});
+
+await test('After an update, a phone never mixes old and new files; the app opens offline', async () => {
+  // like GitHub Pages: the browser may reuse a file for 10 minutes without asking
+  let version = 'one';
+  const srv = http.createServer((req, res) => {
+    const p = new URL(req.url, 'http://x').pathname;
+    const type = { '.js': 'text/javascript' }[path.extname(p)] || 'text/html';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'max-age=600' });
+    if (p === '/sw.js') return res.end(fs.readFileSync('docs/sw.js'));
+    if (p === '/part.js') return res.end(`document.title = '${version}';`);
+    return res.end('<!doctype html><script>navigator.serviceWorker.register("sw.js")</script><script src="part.js"></script>');
+  });
+  await new Promise((r) => srv.listen(8099, '127.0.0.1', r));
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto('http://127.0.0.1:8099/');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await waitFor(() => page.evaluate(() => !!navigator.serviceWorker.controller), 'service worker in charge');
+  await page.goto('http://127.0.0.1:8099/?r=ABCDEF');
+  assert.equal(await page.title(), 'one');
+  version = 'two';
+  await page.goto('http://127.0.0.1:8099/?r=ABCDEF');
+  assert.equal(await page.title(), 'two', 'the new file right away');
+  const kept = await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async (k) => (await (await caches.open(k)).keys()).map((r) => r.url)))).flat());
+  assert.ok(!kept.some((u) => u.includes('?')), `no Jam codes in the offline store: ${kept}`);
+  await new Promise((r) => { srv.close(r); srv.closeAllConnections(); });
+  await page.goto('http://127.0.0.1:8099/?r=GHJKLM');
+  assert.equal(await page.title(), 'two', 'opens without a connection');
+  await context.close();
 });
 
 await test('Screenshots of every screen (visual check)', async () => {

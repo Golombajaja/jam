@@ -2,13 +2,17 @@
 import {
   initializeApp, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, signInAnonymously, onAuthStateChanged, connectAuthEmulator,
   getDatabase, ref, get, set, update, remove, push, onValue, onDisconnect,
-  runTransaction, connectDatabaseEmulator,
+  runTransaction, connectDatabaseEmulator, serverTimestamp, query, orderByValue, endAt, limitToFirst,
 } from '../vendor/firebase.mjs';
 import { CONFIG } from './config.js';
 import * as T from './timeline.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
+
+// A Jam nobody has opened for this long is deleted. database.rules.json enforces the same limit.
+export const STALE_MS = 40 * 24 * 60 * 60 * 1000;
+const TOUCH_EVERY_MS = 6 * 60 * 60 * 1000;
 
 let db, auth, uid;
 let offset = 0;
@@ -75,14 +79,51 @@ function newCode() {
   return Array.from(a, (n) => CODE_CHARS[n % CODE_CHARS.length]).join('');
 }
 
+// The room and its entry in `activity` (server time of the last visit) are written together.
+// The rules refuse the write if the code is already taken, so a refusal just means "try another code".
 export async function createRoom() {
   for (let i = 0; i < 5; i++) {
     const code = newCode();
-    const r = ref(db, `rooms/${code}/meta`);
-    const res = await runTransaction(r, (cur) => (cur ? undefined : { createdAt: serverNow(), createdBy: uid }));
-    if (res.committed) return code;
+    try {
+      await update(ref(db), {
+        [`rooms/${code}/meta`]: { createdAt: serverNow(), createdBy: uid },
+        [`activity/${code}`]: serverTimestamp(),
+      });
+    } catch {
+      // Refused: the code is taken, or the database still has the rules from before Jams had
+      // an activity entry. Those accept the Jam alone; the current rules refuse that.
+      try { await createWithoutActivity(code); } catch { continue; }
+    }
+    cleanupOldRooms();
+    return code;
   }
   throw new Error('Could not create a Jam. Please try again.');
+}
+
+async function createWithoutActivity(code) {
+  const res = await runTransaction(ref(db, `rooms/${code}/meta`), (cur) => (cur ? undefined : { createdAt: serverNow(), createdBy: uid }), { applyLocally: false });
+  if (!res.committed) throw new Error('code taken');
+}
+
+// Free clean-up without a server: whenever someone starts a Jam, their phone deletes up to
+// 20 Jams that nobody has opened for more than 40 days. The rules only let anyone list and
+// delete those, so active Jams stay private and can't be deleted this way.
+export async function cleanupOldRooms() {
+  try {
+    // An hour of slack for clock differences. The extra half millisecond is needed: the rules
+    // compare this number with `now`, and the database only compares a query bound with it
+    // when the bound is not a whole number.
+    const cutoff = Math.floor(serverNow()) - STALE_MS - 60 * 60 * 1000 - 0.5;
+    const old = await get(query(ref(db, 'activity'), orderByValue(), endAt(cutoff), limitToFirst(20)));
+    const jobs = [];
+    old.forEach((c) => {
+      if (CODE_RE.test(c.key)) jobs.push(update(ref(db), { [`rooms/${c.key}`]: null, [`activity/${c.key}`]: null }).catch(() => {}));
+    });
+    await Promise.all(jobs);
+    return jobs.length;
+  } catch {
+    return 0; // best-effort: never let clean-up get in the way of starting a Jam
+  }
 }
 
 export async function roomExists(code) {
@@ -99,6 +140,8 @@ export class Room {
     this.data = { queue: {}, members: {}, playback: null };
     this.queue = [];
     this.unsubs = [];
+    this.lastOrder = new Map(); // where each song was, also after it was removed
+    this.loaded = new Promise((resolve) => { this.setLoaded = resolve; }); // first queue and playback received
   }
 
   r(path = '') {
@@ -110,11 +153,32 @@ export class Room {
     this.services = services;
     const memberRef = this.r(`members/${uid}`);
     // Re-register on every reconnect; drop out automatically when the connection closes.
-    this.unsubs.push(onConnectionChange(async (connected) => {
+    const register = async () => {
+      try {
+        const armed = onDisconnect(memberRef).remove();
+        const listed = set(memberRef, { name: this.name, joinedAt: serverNow(), ...this.services });
+        await Promise.all([armed, listed]);
+      } catch (e) { console.warn('could not join the member list', e); }
+    };
+    let online = false;
+    this.unsubs.push(onConnectionChange((connected) => {
+      online = connected;
       if (!connected) return;
-      await onDisconnect(memberRef).remove();
-      await set(memberRef, { name: this.name, joinedAt: serverNow(), ...this.services });
+      register();
+      this.touch();
     }));
+    // After switching from Wi-Fi to mobile data, the server notices the end of the old
+    // connection up to a minute later and then takes this person off the list, although
+    // they are back. Whoever is still here signs up again.
+    this.unsubs.push(onValue(memberRef, (s) => { if (online && !s.exists()) register(); }));
+    // Keep the Jam marked as in use while this phone has it open.
+    const timer = setInterval(() => this.touch(), TOUCH_EVERY_MS);
+    this.unsubs.push(() => clearInterval(timer));
+  }
+
+  // Records "someone used this Jam just now", which keeps it from being cleaned up.
+  touch() {
+    return set(ref(db, `activity/${this.code}`), serverTimestamp()).catch(() => {});
   }
 
   async setServices(services) {
@@ -123,10 +187,15 @@ export class Room {
   }
 
   subscribe(cb) {
+    const waiting = new Set(['queue', 'playback']);
     const handlers = ['queue', 'members', 'playback'].map((key) =>
       onValue(this.r(key), (s) => {
         this.data[key] = s.val();
-        if (key === 'queue') this.queue = T.sortedQueue(this.data.queue);
+        if (key === 'queue') {
+          this.queue = T.sortedQueue(this.data.queue);
+          for (const q of this.queue) this.lastOrder.set(q.id, q.order);
+        }
+        if (waiting.delete(key) && !waiting.size) this.setLoaded();
         cb(this.data, key);
       }));
     this.unsubs.push(...handlers);
@@ -162,6 +231,7 @@ export class Room {
       ...item, order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
     }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     await set(newRef, clean);
+    this.touch();
     // Nothing playing (new Jam, or the queue had ended)? Start the new song.
     await this.transition((pb, now) =>
       (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid) : null));
@@ -172,7 +242,8 @@ export class Room {
     const cur = this.data.playback?.itemId;
     if (!cur || cur === id) return;
     const others = this.queue.filter((q) => q.id !== id);
-    await update(this.r(`queue/${id}`), { order: T.orderAfterCurrent(others, cur) });
+    const i = others.findIndex((q) => q.id === cur);
+    await this.moveTo(id, i < 0 ? others.length : i + 1);
   }
 
   // Move a song to position `index` (0 = top) of the shared queue, for everyone.
@@ -196,6 +267,7 @@ export class Room {
   }
 
   playItem(id) {
+    if (!this.itemById(id)) return Promise.resolve(false); // someone just removed it
     return this.transition((pb, now) => T.startItem(id, now, pb?.rev || 0, uid));
   }
 
@@ -221,11 +293,18 @@ export class Room {
   }
 
   advanceFrom(itemId) {
-    return this.transition((pb, now) => T.advance(pb, this.queue, itemId, now, uid));
+    return this.transition((pb, now) => {
+      let queue = this.queue;
+      // The song was removed: carry on from the place in the queue where it was.
+      if (!this.itemById(itemId) && this.lastOrder.has(itemId)) {
+        queue = T.sortedQueue({ ...this.data.queue, [itemId]: { order: this.lastOrder.get(itemId) } });
+      }
+      return T.advance(pb, queue, itemId, now, uid);
+    });
   }
 
   async markUnplayable(itemId, reason) {
-    await update(this.r(`queue/${itemId}`), { unplayable: reason || 'unplayable' });
+    if (this.itemById(itemId)) await update(this.r(`queue/${itemId}`), { unplayable: reason || 'unplayable' });
     await this.advanceFrom(itemId);
   }
 

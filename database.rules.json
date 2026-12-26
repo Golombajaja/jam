@@ -3,39 +3,63 @@
     "rooms": {
       "$code": {
         ".read": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",
-        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",
+        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && !newData.exists() && root.child('activity').child($code).val() < now - 3456000000 && !newData.parent().parent().child('activity').child($code).exists()",
         "meta": {
-          ".validate": "newData.hasChildren(['createdAt', 'createdBy'])"
+          ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && !data.exists() && newData.parent().parent().parent().child('activity').child($code).val() == now",
+          ".validate": "newData.hasChildren(['createdAt', 'createdBy']) && newData.child('createdBy').val() === auth.uid",
+          "createdAt": { ".validate": "newData.isNumber()" },
+          "createdBy": { ".validate": "newData.isString()" },
+          "$other": { ".validate": false }
         },
         "members": {
           "$uid": {
-            ".write": "auth != null && auth.uid === $uid",
-            ".validate": "!newData.exists() || (newData.child('name').isString() && newData.child('name').val().length <= 40)"
+            ".write": "auth != null && auth.uid === $uid && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && (!newData.exists() || root.child('rooms').child($code).child('meta').exists())",
+            ".validate": "newData.hasChildren(['name'])",
+            "name": { ".validate": "newData.isString() && newData.val().length <= 40" },
+            "joinedAt": { ".validate": "newData.isNumber()" },
+            "spotify": { ".validate": "newData.isBoolean()" },
+            "$other": { ".validate": false }
           }
         },
         "queue": {
           "$item": {
-            ".validate": "!newData.exists() || (newData.hasChildren(['source', 'ref', 'order']) && newData.child('source').val().matches(/^(youtube|spotify|tidal|fake)$/) && newData.child('ref').isString() && newData.child('ref').val().length <= 64)",
-            "title": {
-              ".validate": "newData.isString() && newData.val().length <= 200"
-            },
-            "artist": {
-              ".validate": "newData.isString() && newData.val().length <= 200"
-            },
-            "thumb": {
-              ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')"
-            },
-            "ytMatch": {
-              ".validate": "newData.isString() && newData.val().length <= 11"
-            },
-            "durationMs": {
-              ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() < 86400000"
-            }
+            ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && (!newData.exists() || root.child('rooms').child($code).child('meta').exists())",
+            ".validate": "newData.hasChildren(['source', 'ref', 'order'])",
+            "source": { ".validate": "newData.isString() && newData.val().matches(/^(youtube|spotify|tidal|fake)$/)" },
+            "ref": { ".validate": "newData.isString() && newData.val().length <= 64" },
+            "order": { ".validate": "newData.isNumber()" },
+            "title": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "artist": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "thumb": { ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')" },
+            "ytMatch": { ".validate": "newData.isString() && newData.val().length <= 11" },
+            "durationMs": { ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() < 86400000" },
+            "addedBy": { ".validate": "newData.isString() && newData.val().length <= 128" },
+            "addedByName": { ".validate": "newData.isString() && newData.val().length <= 40" },
+            "addedAt": { ".validate": "newData.isNumber()" },
+            "unplayable": { ".validate": "newData.isString() && newData.val().length <= 200" },
+            "$other": { ".validate": false }
           }
         },
         "playback": {
-          ".validate": "!newData.exists() || newData.hasChildren(['itemId', 'playing', 'positionMs', 'at', 'rev'])"
-        }
+          ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && newData.exists() && root.child('rooms').child($code).child('meta').exists()",
+          ".validate": "newData.hasChildren(['itemId', 'playing', 'positionMs', 'at', 'rev'])",
+          "itemId": { ".validate": "newData.isString() && newData.val().length <= 64" },
+          "playing": { ".validate": "newData.isBoolean()" },
+          "positionMs": { ".validate": "newData.isNumber()" },
+          "at": { ".validate": "newData.isNumber()" },
+          "rev": { ".validate": "newData.isNumber()" },
+          "ended": { ".validate": "newData.isBoolean()" },
+          "by": { ".validate": "newData.isString() && newData.val().length <= 128" },
+          "$other": { ".validate": false }
+        },
+        "$other": { ".validate": false }
+      }
+    },
+    "activity": {
+      ".read": "auth != null && query.orderByValue == true && query.endAt <= now - 3456000000 && query.limitToFirst <= 20",
+      ".indexOn": ".value",
+      "$code": {
+        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && ((newData.val() == now && newData.parent().parent().child('rooms').child($code).child('meta').exists()) || (!newData.exists() && data.val() < now - 3456000000 && !newData.parent().parent().child('rooms').child($code).exists()))"
       }
     }
   }
