@@ -93,10 +93,16 @@ export function seek(pb, positionMs, serverNow, by) {
 // Advance past `fromItemId`. Guarded: does nothing if another phone already advanced.
 export const LATE_MS = 2000;
 
-export function advance(pb, queue, fromItemId, serverNow, by) {
+// lengthMs: given when the song plays to its end, its real length. The next song then begins
+// exactly at that end. Every phone works out the same moment by itself, so none has to hear
+// from another one first, and there is no silence in which a locked phone falls asleep.
+export function advance(pb, queue, fromItemId, serverNow, by, lengthMs = 0) {
   if (!pb || pb.itemId !== fromItemId) return null;
   const nxt = nextItem(queue, fromItemId);
   const cur = queue.find((q) => q.id === fromItemId);
+  if (nxt && pb.playing && lengthMs > 0) {
+    return { itemId: nxt.id, playing: true, positionMs: 0, at: pb.at + (lengthMs - (pb.positionMs || 0)), rev: (pb.rev || 0) + 1, ended: false, by };
+  }
   if (nxt && pb.playing && cur?.durationMs) {
     // Nobody had the Jam open when the song ended (e.g. all screens locked while the
     // Spotify apps played on): the next song began when this one ended, not now.
@@ -107,6 +113,14 @@ export function advance(pb, queue, fromItemId, serverNow, by) {
   }
   if (nxt) return startItem(nxt.id, serverNow, pb.rev || 0, by);
   return { ...pb, playing: false, positionMs: 0, at: serverNow, ended: true, rev: (pb.rev || 0) + 1, by };
+}
+
+// The song turned out to be unplayable. Often it had just been started, so there is silence:
+// the next one follows quickly.
+export const SKIP_LEAD_MS = 300;
+export function skipUnplayable(pb, queue, fromItemId, serverNow, by) {
+  const out = advance(pb, queue, fromItemId, serverNow, by);
+  return out?.playing && out.at > serverNow ? { ...out, at: serverNow + SKIP_LEAD_MS } : out;
 }
 
 export function previous(pb, queue, serverNow, by) {

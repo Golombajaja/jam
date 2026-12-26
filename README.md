@@ -36,7 +36,11 @@ a Spotify link. A TIDAL link uses one to three. Pasted YouTube links don't. When
   from Firebase's server clock. It lines itself up at the start of each song, and after that only
   if it is 30 s or more off. The playback speed is never changed. Changes are made in
   transactions, so two people pressing Next at once skip one song.
-- New songs start 1.5 s in the future, so every phone can buffer and starts together.
+- A song that follows by itself begins exactly when the previous one ends. Every phone knows that
+  moment in advance and loads the next song just before it, while the old one still plays: a locked
+  iPhone puts the page to sleep as soon as there is no sound. Nothing waits for the network. The
+  price is that the last moments of a song (as long as the phone takes to start one) are cut.
+- Next and "Play now" start 1.5 s in the future, so every phone can buffer and starts together.
 - Clean-up without a server (free on the Spark plan): `activity/<CODE>` holds the server time
   someone last had the Jam open (refreshed on join, when a song is added, and every 6 hours while
   open). Whenever someone starts a Jam, their phone deletes up to 20 Jams unused for more than
