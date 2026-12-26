@@ -6,12 +6,20 @@ the same moment, wherever they are. Friends join with a link or QR code, no acco
 | Source  | How it plays | Needs |
 |---------|--------------|-------|
 | YouTube | Inside Jam, kept in sync automatically | Nothing |
-| Spotify | Jam remote-controls each person's own Spotify app and keeps it in sync | Spotify Premium; each listener's email added to the Spotify app (max 5, Spotify's rule) |
-| TIDAL   | Its YouTube version plays inside Jam on every phone, kept in sync automatically | The song's name, typed when adding the link; a YouTube Data API key |
+| Spotify | As its YouTube version, inside Jam | Nothing (optional sign-in, see below) |
+| TIDAL   | As its YouTube version, inside Jam | The song's name, typed when adding the link |
 
 TIDAL can't be controlled by other apps, and its developer player only plays 30-second previews,
 which is why TIDAL songs play as their YouTube version. TIDAL links don't reveal the song's name
 to a website either, so it is typed once; each phone remembers it for 30 days.
+
+Optional Spotify sign-in: with a `spotifyClientId`, Jam remote-controls each signed-in person's own
+Spotify app instead. Spotify allows this only for people with Premium whose email you added by hand
+(max 5), or for registered businesses it has verified. For a Jam that anyone can use, leave it empty,
+otherwise strangers see a Connect Spotify button that fails for them.
+
+YouTube allows about 100 searches a day for the whole app. A search by name uses one, and so does adding
+a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app says so and when they come back.
 
 ## How it works
 

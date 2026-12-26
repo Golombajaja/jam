@@ -18,6 +18,19 @@ h3 { font-size: 18px; margin: 0; }
 .view.center { min-height: calc(100dvh - 40px); display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 14px; }
 .logo { border-radius: 22px; }
 .tagline { color: var(--muted); margin: 0 0 18px; font-size: 18px; }
+.view.center > .tagline { max-width: 340px; }
+.intro { max-width: 320px; margin: -8px 0 4px; font-size: 15px; }
+.steps { list-style: none; counter-reset: step; margin: 14px 0 0; padding: 0; width: 100%; max-width: 320px; text-align: left; font-size: 15px; color: var(--muted); }
+.steps li { counter-increment: step; position: relative; padding: 5px 0 5px 36px; }
+.steps li::before { content: counter(step); position: absolute; left: 0; top: 4px; width: 24px; height: 24px; border-radius: 50%; background: var(--card2); color: var(--accent2); font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.steps b { color: var(--text); }
+.chips { display: flex; gap: 8px; }
+#dlg-help h3 { outline: none; }
+#dlg-help h4 { margin: 18px 0 4px; font-size: 16px; }
+#dlg-help p, #dlg-help dd { margin: 0; color: var(--muted); font-size: 15px; }
+#dlg-help b { color: var(--text); }
+.services { margin: 8px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 12px; }
+.services dt { padding-top: 1px; }
 .hint { color: var(--muted); font-size: 14px; margin: 6px 0; }
 .warn { color: #ffcf5c; font-size: 14px; }
 .error { color: var(--danger); font-size: 14px; margin: 6px 0; }

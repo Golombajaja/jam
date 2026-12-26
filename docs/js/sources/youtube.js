@@ -194,6 +194,7 @@ export class YouTubeSource {
 
   // Called about twice a second and whenever the shared state changes.
   async sync(item, expectedMs, playing, rev) {
+    if (!this.item && Date.now() < (this.retryAt || 0)) return; // YouTube just failed to load
     this.mount.hidden = false;
     this.wantPlaying = playing && expectedMs >= -this.lead;
     this.lastExpected = expectedMs;
@@ -202,7 +203,18 @@ export class YouTubeSource {
       this.item = item;
       this.resetItem();
       this.lastRev = rev;
-      await this.ensurePlayer(item.ref);
+      try {
+        await this.ensurePlayer(item.ref);
+      } catch (e) {
+        // No internet, or an ad blocker stopped YouTube: say so, and try again every few seconds.
+        this.ready = null;
+        if (this.item === item) this.item = null;
+        this.retryAt = Date.now() + 5000;
+        this.loadFailed = true;
+        this.cb.onStatus({ kind: 'yt-load', text: 'YouTube can’t load on this phone. Check your internet, and turn off any ad blocker for this page. Jam keeps trying.' });
+        throw e;
+      }
+      if (this.loadFailed) { this.loadFailed = false; this.cb.onStatus(null); }
       if (this.item !== item) return;
       // Moving on from a song while the Jam plays (often with the screen locked): don't cue,
       // which stops the player. Load the next video at its start moment instead, which
@@ -326,6 +338,8 @@ export class YouTubeSource {
     if (this.player?.pauseVideo) this.player.pauseVideo();
     this.item = null;
     this.mount.hidden = true;
+    this.retryAt = 0;
+    if (this.loadFailed) { this.loadFailed = false; this.cb.onStatus(null); }
     this.setBlocked(false);
   }
 }

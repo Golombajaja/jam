@@ -7,13 +7,14 @@ const TICK_MS = 500;
 const END_GRACE_MS = 600; // let the player report "ended" itself before forcing the next song
 
 export class Engine {
-  constructor(room, sources, { onStatus, needMatch, spotifyConfigured, canMatch }) {
+  constructor(room, sources, { onStatus, needMatch, spotifyConfigured, canMatch, searchesUsedUp }) {
     this.room = room;
     this.sources = sources;
     this.onStatus = onStatus;
     this.needMatch = needMatch || (() => {});
     this.spotifyConfigured = !!spotifyConfigured;
     this.canMatch = !!canMatch; // a YouTube key exists, so Spotify songs can fall back to YouTube
+    this.searchesUsedUp = searchesUsedUp || (() => false);
     this.active = null;
     this.advancedFor = '';
     this.timer = setInterval(() => this.tick(), TICK_MS);
@@ -80,7 +81,10 @@ export class Engine {
         };
       }
       this.needMatch(item); // finds a version, or skips the song
-      return { name: null, play: item, can: { ok: false, kind: 'tidal-nomatch', text: 'Looking for the YouTube version of this song…' }, note: null };
+      const text = this.searchesUsedUp()
+        ? 'Jam can’t look up this TIDAL song right now because today’s searches are used up. Tap Next, or add it again as a YouTube link.'
+        : 'Looking for the YouTube version of this song…';
+      return { name: null, play: item, can: { ok: false, kind: 'tidal-nomatch', text }, note: null };
     }
     if (item.source !== 'spotify' || spotifyPlayableHere()) {
       const src = this.sources[item.source];
@@ -93,16 +97,26 @@ export class Engine {
         name: 'youtube',
         play: { ...item, ref: item.ytMatch },
         can: { ok: true },
-        note: { kind: 'fallback', text: 'Playing the YouTube version of this Spotify song (no Spotify Premium connected on this phone).', ...offer },
+        note: { kind: 'fallback', text: this.spotifyConfigured
+          ? 'Playing the YouTube version of this Spotify song (no Spotify Premium connected on this phone).'
+          : 'Playing the YouTube version of this Spotify song.', ...offer },
       };
     }
     if (!this.canMatch || item.ytMatch === 'none') {
       const text = item.ytMatch === 'none'
-        ? 'No YouTube version of this song was found. Connect Spotify Premium to hear it.'
+        ? `No YouTube version of this song was found. ${this.spotifyConfigured ? 'Connect Spotify Premium to hear it.' : 'Tap Next, or add it again as a YouTube link.'}`
         : this.spotifyConfigured ? 'Connect Spotify (Premium) to hear this song.' : "This phone can't play Spotify songs.";
       return { name: 'spotify', play: item, can: { ok: false, kind: 'spotify-connect', text, ...offer }, note: null };
     }
     this.needMatch(item);
+    if (this.searchesUsedUp()) {
+      return {
+        name: 'spotify',
+        play: item,
+        can: { ok: false, kind: 'spotify-nomatch', text: 'Jam can’t look up this Spotify song right now because today’s searches are used up. Tap Next, or add it again as a YouTube link.', ...offer },
+        note: null,
+      };
+    }
     return {
       name: 'spotify',
       play: item,

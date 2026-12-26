@@ -824,6 +824,7 @@ await test('TIDAL: asks for the name, explains a missing version, remembers song
   const searches = () => a.ytData.filter((x) => x.startsWith('search:')).length;
   const inDialog = () => a.evaluate(() => document.getElementById('dlg-add').open);
   await a.click('#btn-add');
+  await a.waitForFunction(() => document.activeElement?.id === 'add-input'); // the sheet focuses it once open
   await a.fill('#add-input', 'https://tidal.com/track/333');
   assert.ok(await a.isVisible('#tidal-title'), 'name field shown');
   await a.click('#form-add button[type=submit]');
@@ -884,6 +885,110 @@ await test('Bad links get a clear message; Android share adds to the Jam', async
   assert.equal(await a.textContent('#room-code'), code);
   await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 1, 'shared song added');
   noErrors(a);
+  await closeAll(a);
+});
+
+await test('Newcomer: home and invite explain themselves, help opens everywhere', async () => {
+  const a = await phone('A', 'iPhone SE', { ytKey: 'test-yt-key' });
+  await a.goto(BASE + Q);
+  await a.waitForSelector('#view-home:not([hidden])');
+  assert.equal(await a.locator('.steps li').count(), 3);
+  await a.click('#view-home [data-help]');
+  assert.ok(await a.isVisible('#dlg-help'), 'help opens on the home screen');
+  assert.equal(await a.evaluate(() => document.getElementById('dlg-help').scrollTop), 0, 'help opens at its top');
+  await a.click('#dlg-help [data-close]');
+  const code = await startJam(a, 'Ana');
+  await a.click('#view-room [data-help]');
+  assert.ok(await a.isVisible('#dlg-help'), 'help opens in the Jam');
+  await a.click('#dlg-help [data-close]');
+  const b = await phone('B', 'Pixel 7');
+  await b.goto(`${BASE}${Q}&r=${code}`);
+  await waitFor(async () => (await b.textContent('#name-intro')).includes('same music as everyone'), 'invited person is told what this is');
+  noErrors(a, b);
+  await closeAll(a, b);
+});
+
+await test('Newcomer: help does not promise Spotify sign-in when it is not set up', async () => {
+  const a = await phone('A', 'iPhone 15');
+  await a.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const CONFIG = { firebase: null, spotifyClientId: '', youtubeApiKey: 'test-yt-key' };" }));
+  await a.goto(BASE + Q);
+  await a.click('#view-home [data-help]');
+  const t = await a.textContent('#help-spotify');
+  assert.ok(t.includes('YouTube version') && !t.includes('Premium'), t);
+  await closeAll(a);
+});
+
+await test('Search: one YouTube search per tap on Search, none while typing, repeats are free', async () => {
+  const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.type('#add-input', 'never gonna', { delay: 120 });
+  await sleep(800);
+  assert.deepEqual(a.ytData, [], 'typing uses no search');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Search');
+  await a.click('#btn-add-submit');
+  await a.waitForSelector('#results li');
+  await a.click('#btn-add-submit');
+  await sleep(400);
+  assert.equal(a.ytData.length, 1, 'same words searched once');
+  await a.fill('#add-input', 'https://youtu.be/dQw4w9WgXcQ');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Add');
+  assert.equal(await a.locator('#results li').count(), 0);
+  await a.fill('#add-input', 'nothing');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => (await a.isVisible('#add-error')) && (await a.textContent('#add-error')).includes('Nothing found'), 'no results explained');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('Search used up for the day: explained, links still work, silent Spotify songs refused', async () => {
+  const a = await phone('A', 'Pixel 7');
+  await a.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const CONFIG = { firebase: null, spotifyClientId: '', youtubeApiKey: 'used-up-key' };" }));
+  await startJam(a, 'Ana');
+  await a.click('#btn-add');
+  await a.fill('#add-input', 'some song');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => /used up.*back around \d.*paste a YouTube link/.test(await a.textContent('#add-error')), 'used up explained');
+  await a.screenshot({ path: '/tmp/shots/9-used-up.png' });
+  await a.fill('#add-input', 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  await a.click('#btn-add-submit');
+  await waitFor(async () => (await a.textContent('#add-error')).includes('Spotify songs need a YouTube search'), 'Spotify explained');
+  assert.equal(await a.evaluate(() => window.__jam.room.queue.length), 0, 'no silent song added');
+  await a.click('#dlg-add [data-close]');
+  await addSong(a, 'https://youtu.be/dQw4w9WgXcQ');
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'pasted link plays', 10000);
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('YouTube blocked on a phone (ad blocker): explained, recovers by itself', async () => {
+  const a = await phone('A', 'Pixel 7');
+  let block = true;
+  await a.route('https://www.youtube.com/iframe_api', (r) => (block ? r.abort() : r.fallback()));
+  await startJam(a, 'Ana');
+  await addSong(a, 'https://youtu.be/LONGLONGLON');
+  await waitFor(async () => (await a.isVisible('#status')) && (await a.textContent('#status-text')).includes('ad blocker'), 'explained');
+  block = false;
+  await waitFor(async () => (await a.evaluate(() => window.__yt && window.__yt.getPlayerState())) === 1, 'plays once unblocked', 12000);
+  await waitFor(async () => !(await a.isVisible('#status')), 'message gone');
+  noErrors(a);
+  await closeAll(a);
+});
+
+await test('No connection when starting: clear message, trying again works', async () => {
+  const a = await phone('A', 'iPhone 15');
+  let block = true;
+  await a.route('http://127.0.0.1:9099/**', (r) => (block ? r.abort() : r.fallback()));
+  await a.goto(BASE + Q);
+  await a.click('#btn-start');
+  await a.fill('#name-input', 'Ana');
+  await a.click('#btn-name');
+  await waitFor(async () => (await a.textContent('#toast')).includes('Check your internet'), 'plain message', 20000);
+  block = false;
+  await a.click('#btn-start');
+  assert.equal(await a.textContent('#btn-name'), 'Start');
+  await a.click('#btn-name');
+  await a.waitForSelector('#view-room:not([hidden])');
   await closeAll(a);
 });
 
