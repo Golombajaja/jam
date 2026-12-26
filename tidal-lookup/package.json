@@ -1,0 +1,15 @@
+{
+  "name": "jam-tidal-lookup",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "^4.0.0" },
+  "cloudflare": {
+    "bindings": {
+      "TIDAL_CLIENT_ID": { "description": "The **Client ID** of your app on [developer.tidal.com](https://developer.tidal.com/dashboard)." },
+      "TIDAL_CLIENT_SECRET": { "description": "The **Client Secret** of the same app. Paste it only here." },
+      "ALLOWED_ORIGIN": { "description": "The website that may use this lookup. Leave it as it is." }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 // Writes docs/js/config.js. Usage:
-//   node tools/configure.mjs --firebase '<firebaseConfig JSON or JS object>' --spotify <clientId> [--youtube <apiKey>]
+//   node tools/configure.mjs --firebase '<firebaseConfig JSON or JS object>' --spotify <clientId> [--youtube <apiKey>] [--tidal <lookup address>]
 import fs from 'node:fs';
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, v, i, arr) => (v.startsWith('--') ? [...a, [v.slice(2), arr[i + 1]]] : a), []));
 const prev = fs.readFileSync(new URL('../docs/js/config.js', import.meta.url), 'utf8');
@@ -23,6 +23,9 @@ export const CONFIG = {
   spotifyClientId: ${JSON.stringify(args.spotify || '')},
   // Optional: YouTube Data API v3 key, enables in-app YouTube search.
   youtubeApiKey: ${JSON.stringify(args.youtube || '')},
+  // Address of the TIDAL lookup (see tidal-lookup/README.md), e.g. "https://jam-tidal-lookup.<name>.workers.dev".
+  // Without it, people have to type the name of a TIDAL song.
+  tidalLookupUrl: ${JSON.stringify(args.tidal || '')},
 };
 `;
 fs.writeFileSync(new URL('../docs/js/config.js', import.meta.url), out);

@@ -3,7 +3,6 @@
 
 const YT_ID = /^[A-Za-z0-9_-]{11}$/;
 const SP_ID = /^[A-Za-z0-9]{22}$/;
-const TIDAL_SHORT = /^(?!\d+$)[A-Za-z0-9_-]{4,64}$/;
 
 export function parseLink(input) {
   const text = String(input || '').trim();
@@ -48,20 +47,17 @@ export function parseLink(input) {
     return { error: 'This is a Spotify short link. In Spotify, tap Share → Copy link to get the full open.spotify.com link.' };
   }
 
-  if (host === 'tidal.com' || host === 'listen.tidal.com' || host === 'link.tidal.com') {
+  if (host === 'tidal.com' || host === 'listen.tidal.com') {
     const i = parts.indexOf('track');
     if (i >= 0 && /^\d+$/.test(parts[i + 1] || '')) return { source: 'tidal', ref: parts[i + 1] };
-    // A short link doesn't say which song it is, but the name typed with it does.
-    if (host === 'link.tidal.com' && parts.length === 1 && TIDAL_SHORT.test(parts[0])) return { source: 'tidal', ref: parts[0] };
     return { error: "That TIDAL link doesn't point to a song." };
   }
 
   return { error: "That doesn't look like a YouTube, Spotify or TIDAL link." };
 }
 
-// A TIDAL ref is a track number, or the code of a link.tidal.com short link.
 export function tidalUrl(ref) {
-  return /^\d+$/.test(ref) ? `https://tidal.com/browse/track/${ref}` : `https://link.tidal.com/${encodeURIComponent(ref)}`;
+  return `https://tidal.com/browse/track/${encodeURIComponent(ref)}`;
 }
 
 function ytResult(id) {

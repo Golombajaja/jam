@@ -7,11 +7,17 @@ the same moment, wherever they are. Friends join with a link or QR code, no acco
 |---------|--------------|-------|
 | YouTube | Inside Jam, kept in sync automatically | Nothing |
 | Spotify | As its YouTube version, inside Jam | Nothing (optional sign-in, see below) |
-| TIDAL   | As its YouTube version, inside Jam | The song's name, typed when adding the link |
+| TIDAL   | As its YouTube version, inside Jam | The TIDAL lookup below; without it, the song's name typed when adding the link |
 
 TIDAL can't be controlled by other apps, and its developer player only plays 30-second previews,
-which is why TIDAL songs play as their YouTube version. TIDAL links don't reveal the song's name
-to a website either, so it is typed once; each phone remembers it for 30 days.
+which is why TIDAL songs play as their YouTube version.
+
+To find exactly the same recording from the link alone, Jam asks a small lookup service for the song's
+title, version, artists, album, length and recording code (ISRC): see [tidal-lookup](tidal-lookup/README.md).
+It then only accepts a video that the label delivered to YouTube, or one on the artist's own channel, whose
+title, version, artist and length all agree (`docs/js/match.js`). If there is none, Jam says so instead of
+playing another version. Without the lookup, the name is typed and the best search result is used. Each
+phone remembers what it found for 30 days.
 
 Optional Spotify sign-in: with a `spotifyClientId`, Jam remote-controls each signed-in person's own
 Spotify app instead. Spotify allows this only for people with Premium whose email you added by hand
@@ -19,7 +25,7 @@ Spotify app instead. Spotify allows this only for people with Premium whose emai
 otherwise strangers see a Connect Spotify button that fails for them.
 
 YouTube allows about 100 searches a day for the whole app. A search by name uses one, and so does adding
-a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app says so and when they come back.
+a Spotify link. A TIDAL link uses one to three. Pasted YouTube links don't. When they run out, the app says so and when they come back.
 
 ## How it works
 

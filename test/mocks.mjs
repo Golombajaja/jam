@@ -3,10 +3,11 @@
 // to exercise the app's real player code.
 import crypto from 'node:crypto';
 
-export const testConfig = (youtubeApiKey = '') => `export const CONFIG = {
+export const testConfig = (youtubeApiKey = '', tidalLookupUrl = '') => `export const CONFIG = {
   firebase: null,
   spotifyClientId: 'test-client-id',
   youtubeApiKey: ${JSON.stringify(youtubeApiKey)},
+  tidalLookupUrl: ${JSON.stringify(tidalLookupUrl)},
 };`;
 export const TEST_CONFIG = testConfig('');
 
