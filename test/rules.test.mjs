@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { initializeApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator, signInAnonymously } from 'firebase/auth';
+import { safeThumb } from '../docs/js/thumbs.js';
 import {
   getDatabase, connectDatabaseEmulator, ref, get, set, update, remove, push, serverTimestamp,
   query, orderByValue, endAt, limitToFirst, goOffline,
@@ -48,7 +49,7 @@ async function refused(p, what) {
 function createRoom(c) {
   return update(ref(db), { [`rooms/${c}/meta`]: { createdAt: Date.now(), createdBy: uid }, [`activity/${c}`]: serverTimestamp() });
 }
-const song = { source: 'youtube', ref: 'dQw4w9WgXcQ', order: 1, title: 'A song', addedBy: 'x', addedByName: 'Ann', addedAt: 1 };
+const song = { source: 'youtube', ref: 'dQw4w9WgXcQ', order: 1, title: 'A song', addedBy: uid, addedByName: 'Ann', addedAt: 1 };
 
 let failures = 0;
 async function test(name, fn) {
@@ -125,6 +126,41 @@ await test('Only Jams unused for more than 40 days can be listed and deleted', a
   assert.ok(await adminGet(`rooms/${young}`), 'the 39-day-old Jam is still there');
   await admin(`rooms/${young}`, null);
   await admin(`activity/${young}`, null);
+});
+
+await test('Song pictures may only come from YouTube and Spotify', async () => {
+  const add = (thumb) => set(push(ref(db, `rooms/${room}/queue`)), { ...song, thumb });
+  for (const ok of ['https://i.ytimg.com/vi/x/mqdefault.jpg', 'https://i.scdn.co/image/x', 'https://image-cdn-ak.spotifycdn.com/image/x']) {
+    assert.equal(safeThumb(ok), ok);
+    await allowed(add(ok));
+  }
+  for (const bad of ['https://tracker.example/a.png', 'https://i.ytimg.com.evil.example/a.png', 'https://i.ytimg.com@evil.example/a.png',
+    'https://evil.example/https://i.ytimg.com/a.png', 'https://i.ytimg.com\\@evil.example/', 'http://i.ytimg.com/a.png', 'https://evilscdn.co/a.png', 'https://a.b/.scdn.co/x']) {
+    assert.equal(safeThumb(bad), undefined, bad);
+    await refused(add(bad), bad);
+  }
+});
+
+await test("Nobody can add a song as someone else, but everyone can still move and remove everyone's songs", async () => {
+  await refused(set(ref(db, `rooms/${room}/queue/f`), { ...song, addedBy: 'bob' }), 'a song in the name of another person');
+  await admin(`rooms/${room}/queue/b`, { ...song, addedBy: 'bob', addedByName: 'Bob', thumb: 'https://old.example/a.png' });
+  await allowed(update(ref(db, `rooms/${room}/queue/b`), { order: 7 }));
+  await allowed(update(ref(db, `rooms/${room}/queue`), { 'b/order': 8 }));
+  await refused(update(ref(db, `rooms/${room}/queue/b`), { addedByName: 'Eve' }), "changing the name on someone else's song");
+  await allowed(remove(ref(db, `rooms/${room}/queue/b`)));
+  await allowed(set(ref(db, `rooms/${room}/queue/m`), song));
+  await allowed(update(ref(db, `rooms/${room}/queue`), { 'm/addedByName': null }));
+});
+
+await test('A Jam unused for more than 40 days can no longer be read or revived', async () => {
+  const old = code();
+  await admin(`rooms/${old}`, { meta: { createdAt: 1, createdBy: 'x' }, queue: { a: { ...song } } });
+  await admin(`activity/${old}`, Date.now() - 39 * DAY);
+  await allowed(get(ref(db, `rooms/${old}`)));
+  await admin(`activity/${old}`, Date.now() - 41 * DAY);
+  await refused(get(ref(db, `rooms/${old}`)), 'reading an expired Jam');
+  await refused(set(ref(db, `activity/${old}`), serverTimestamp()), 'reviving an expired Jam');
+  await allowed(update(ref(db), { [`rooms/${old}`]: null, [`activity/${old}`]: null }));
 });
 
 goOffline(db);

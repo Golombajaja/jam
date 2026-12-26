@@ -2,7 +2,7 @@
   "rules": {
     "rooms": {
       "$code": {
-        ".read": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",
+        ".read": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && (!root.child('activity').child($code).exists() || root.child('activity').child($code).val() >= now - 3456000000)",
         ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && !newData.exists() && root.child('activity').child($code).val() < now - 3456000000 && !newData.parent().parent().child('activity').child($code).exists()",
         "meta": {
           ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && !data.exists() && newData.parent().parent().parent().child('activity').child($code).val() == now",
@@ -30,11 +30,11 @@
             "order": { ".validate": "newData.isNumber()" },
             "title": { ".validate": "newData.isString() && newData.val().length <= 200" },
             "artist": { ".validate": "newData.isString() && newData.val().length <= 200" },
-            "thumb": { ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().beginsWith('https://')" },
+            "thumb": { ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().matches(/^https:\\/\\/(i[.]ytimg[.]com|[a-z0-9-]+[.]scdn[.]co|[a-z0-9-]+[.]spotifycdn[.]com)\\//)" },
             "ytMatch": { ".validate": "newData.isString() && newData.val().length <= 11" },
             "durationMs": { ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() < 86400000" },
-            "addedBy": { ".validate": "newData.isString() && newData.val().length <= 128" },
-            "addedByName": { ".validate": "newData.isString() && newData.val().length <= 40" },
+            "addedBy": { ".validate": "newData.isString() && (newData.val() === auth.uid || newData.val() === data.val())" },
+            "addedByName": { ".validate": "newData.isString() && newData.val().length <= 40 && (newData.val() === data.val() || newData.parent().child('addedBy').val() === auth.uid)" },
             "addedAt": { ".validate": "newData.isNumber()" },
             "unplayable": { ".validate": "newData.isString() && newData.val().length <= 200" },
             "$other": { ".validate": false }
@@ -59,7 +59,7 @@
       ".read": "auth != null && query.orderByValue == true && query.endAt <= now - 3456000000 && query.limitToFirst <= 20",
       ".indexOn": ".value",
       "$code": {
-        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && ((newData.val() == now && newData.parent().parent().child('rooms').child($code).child('meta').exists()) || (!newData.exists() && data.val() < now - 3456000000 && !newData.parent().parent().child('rooms').child($code).exists()))"
+        ".write": "auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/) && ((newData.val() == now && (!data.exists() || data.val() >= now - 3456000000) && newData.parent().parent().child('rooms').child($code).child('meta').exists()) || (!newData.exists() && data.val() < now - 3456000000 && !newData.parent().parent().child('rooms').child($code).exists()))"
       }
     }
   }

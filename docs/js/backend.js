@@ -6,6 +6,7 @@ import {
 } from '../vendor/firebase.mjs';
 import { CONFIG } from './config.js';
 import * as T from './timeline.js';
+import { safeThumb } from './thumbs.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
@@ -127,8 +128,22 @@ export async function cleanupOldRooms() {
 }
 
 export async function roomExists(code) {
-  const s = await get(ref(db, `rooms/${code}/meta`));
-  return s.exists();
+  try {
+    const s = await get(ref(db, `rooms/${code}/meta`));
+    return s.exists();
+  } catch (e) {
+    // The rules close a Jam once it is due for deletion, even before it has been deleted.
+    if (/permission[_ ]denied/i.test(`${e?.code} ${e?.message}`)) return false;
+    throw e;
+  }
+}
+
+// The rules refuse a whole song if one of its details is over their limits, so keep within them.
+function withinLimits(meta) {
+  const out = { ...meta, thumb: safeThumb(meta.thumb) };
+  for (const k of ['title', 'artist']) if (out[k]) out[k] = String(out[k]).slice(0, 200);
+  if (!(out.durationMs > 0 && out.durationMs < 86400000)) delete out.durationMs;
+  return out;
 }
 
 // --- one room session -------------------------------------------------------
@@ -192,6 +207,7 @@ export class Room {
       onValue(this.r(key), (s) => {
         this.data[key] = s.val();
         if (key === 'queue') {
+          for (const it of Object.values(this.data.queue || {})) it.thumb = safeThumb(it.thumb);
           this.queue = T.sortedQueue(this.data.queue);
           for (const q of this.queue) this.lastOrder.set(q.id, q.order);
         }
@@ -204,8 +220,12 @@ export class Room {
   async leave() {
     this.unsubs.forEach((u) => u());
     this.unsubs = [];
-    await onDisconnect(this.r(`members/${uid}`)).cancel?.();
-    await remove(this.r(`members/${uid}`));
+    // Sent together without waiting for each other, so leaving also works while offline.
+    const jobs = [onDisconnect(this.r(`members/${uid}`)).cancel(), remove(this.r(`members/${uid}`))];
+    // Someone who leaves takes their name with them; their songs stay.
+    const mine = this.queue.filter((q) => q.addedBy === uid && q.addedByName);
+    if (mine.length) jobs.push(update(this.r('queue'), Object.fromEntries(mine.map((q) => [`${q.id}/addedByName`, null]))));
+    await Promise.all(jobs);
   }
 
   itemById(id) {
@@ -222,13 +242,14 @@ export class Room {
   }
 
   async addItem(item, { playNext = false } = {}) {
+    await this.loaded; // a song shared from another app is added right after joining: wait for the queue
     const pbNow = this.data.playback;
     const order = playNext && pbNow?.itemId
       ? T.orderAfterCurrent(this.queue, pbNow.itemId)
       : T.orderAtEnd(this.queue);
     const newRef = push(this.r('queue'));
     const clean = Object.fromEntries(Object.entries({
-      ...item, order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
+      ...withinLimits(item), order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
     }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     await set(newRef, clean);
     this.touch();
@@ -318,8 +339,9 @@ export class Room {
     const item = this.itemById(itemId);
     if (!item) return;
     const patch = {};
+    const found = withinLimits(meta);
     for (const k of ['title', 'artist', 'thumb', 'durationMs']) {
-      if (meta[k] && !item[k]) patch[k] = meta[k];
+      if (found[k] && !item[k]) patch[k] = found[k];
     }
     if (Object.keys(patch).length) await update(this.r(`queue/${itemId}`), patch);
   }

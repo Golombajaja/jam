@@ -43,6 +43,9 @@ a Spotify link. A TIDAL link uses one to three. Pasted YouTube links don't. When
   40 days. The rules let anyone list and delete only those, so active Jams stay private.
 - `database.rules.json` refuses unknown fields everywhere, so nothing but the app's own data can
   be stored, and an active Jam can't be wiped as a whole.
+- Privacy: song pictures may only come from YouTube's and Spotify's image servers (`docs/js/thumbs.js`
+  and the rules hold the same list), a Jam unused for 40 days can't be read any more even before it
+  is deleted, and leaving a Jam takes your name off the songs you added.
 
 ## Setup
 
