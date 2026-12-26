@@ -6,6 +6,33 @@ import { spotifyTrackMeta, spotifySearch } from './sources/spotify.js';
 
 const YT_API = 'https://www.googleapis.com/youtube/v3';
 
+// YouTube allows about 100 searches a day for all of Jam together. Once they are used up,
+// songs can still be added by link, so the app has to say so instead of finding nothing.
+let searchesUsedUp = false;
+export function youtubeSearchesUsedUp() {
+  return searchesUsedUp;
+}
+
+async function youtubeSearch(params) {
+  const r = await fetch(`${YT_API}/search?${new URLSearchParams({ part: 'snippet', type: 'video', maxResults: '8', ...params, key: CONFIG.youtubeApiKey })}`);
+  if (!r.ok) {
+    const body = await r.text().catch(() => '');
+    searchesUsedUp = (r.status === 403 || r.status === 429) && /quota|rateLimit|RESOURCE_EXHAUSTED/i.test(body);
+    throw new Error(`YouTube search failed (${r.status})`);
+  }
+  searchesUsedUp = false;
+  return (await r.json()).items || [];
+}
+
+// The daily count starts again at midnight in California. Returns that moment as a local clock time.
+export function searchesBackAt(now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: 'numeric', minute: 'numeric',
+  }).formatToParts(now).map((x) => [x.type, Number(x.value)]));
+  const back = new Date(now.getTime() + (24 * 60 - p.hour * 60 - p.minute) * 60000);
+  return back.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
 export function ytThumb(id) {
   return `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
 }
@@ -38,9 +65,7 @@ export async function findYouTubeMatch({ title, artist, durationMs }) {
   if (!CONFIG.youtubeApiKey || !title) return null;
   try {
     const q = [artist, title].filter(Boolean).join(' - ') + (durationMs ? ' audio' : '');
-    const r = await fetch(`${YT_API}/search?${new URLSearchParams({ part: 'snippet', type: 'video', videoEmbeddable: 'true', maxResults: '8', q, key: CONFIG.youtubeApiKey })}`);
-    if (!r.ok) return null;
-    const items = (await r.json()).items || [];
+    const items = await youtubeSearch({ videoEmbeddable: 'true', q });
     if (!items.length) return 'none';
     const ids = items.map((it) => it.id.videoId);
     const v = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'contentDetails,status', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
@@ -101,22 +126,31 @@ export function searchAvailable() {
   return { spotify: spotifyLoggedIn(), youtube: !!CONFIG.youtubeApiKey };
 }
 
+const recentSearches = new Map(); // the same words again don't use up another search
+
+// Returns { results, usedUp, failed }.
 export async function search(q) {
+  let failed = false;
   const jobs = [];
-  if (spotifyLoggedIn()) jobs.push(spotifySearch(q).catch(() => []));
+  if (spotifyLoggedIn()) jobs.push(spotifySearch(q).catch(() => { failed = true; return []; }));
   if (CONFIG.youtubeApiKey) {
-    jobs.push(fetch(`${YT_API}/search?${new URLSearchParams({ part: 'snippet', type: 'video', maxResults: '8', q, key: CONFIG.youtubeApiKey })}`)
-      .then((r) => r.json())
-      .then((j) => (j.items || []).map((it) => ({
-        source: 'youtube', ref: it.id.videoId, title: decodeEntities(it.snippet.title), artist: decodeEntities(it.snippet.channelTitle), thumb: ytThumb(it.id.videoId),
-      })))
-      .catch(() => []));
+    const key = q.toLowerCase();
+    const known = recentSearches.get(key);
+    jobs.push(known ? Promise.resolve(known) : youtubeSearch({ videoEmbeddable: 'true', q })
+      .then((items) => {
+        const found = items.map((it) => ({
+          source: 'youtube', ref: it.id.videoId, title: decodeEntities(it.snippet.title), artist: decodeEntities(it.snippet.channelTitle), thumb: ytThumb(it.id.videoId),
+        }));
+        recentSearches.set(key, found);
+        return found;
+      })
+      .catch(() => { failed = true; return []; }));
   }
   const lists = await Promise.all(jobs);
   // interleave so both services show near the top
   const out = [];
   for (let i = 0; lists.some((l) => i < l.length); i++) lists.forEach((l) => l[i] && out.push(l[i]));
-  return out;
+  return { results: out, usedUp: failed && searchesUsedUp, failed };
 }
 
 function decodeEntities(s) {

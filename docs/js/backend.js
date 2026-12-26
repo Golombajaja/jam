@@ -35,7 +35,11 @@ export function backendConfigured() {
 }
 
 export async function initBackend() {
-  if (db) return;
+  if (!db) connect();
+  if (!uid) await signIn(); // also when an earlier try failed, e.g. without internet
+}
+
+function connect() {
   const emu = emulatorHost();
   const cfg = emu
     ? { apiKey: 'demo-key', projectId: 'demo-jam', databaseURL: `http://${emu}?ns=demo-jam-default-rtdb` }
@@ -49,13 +53,16 @@ export async function initBackend() {
     connectDatabaseEmulator(db, h, Number(port));
     connectAuthEmulator(auth, `http://${h}:9099`, { disableWarnings: true });
   }
-  await new Promise((resolve, reject) => {
+  onValue(ref(db, '.info/serverTimeOffset'), (s) => { offset = s.val() || 0; });
+}
+
+function signIn() {
+  return new Promise((resolve, reject) => {
     const stop = onAuthStateChanged(auth, (u) => {
       if (u) { uid = u.uid; stop(); resolve(); }
     }, reject);
-    signInAnonymously(auth).catch(reject);
+    signInAnonymously(auth).catch((e) => { stop(); reject(e); });
   });
-  onValue(ref(db, '.info/serverTimeOffset'), (s) => { offset = s.val() || 0; });
 }
 
 export function onConnectionChange(cb) {
