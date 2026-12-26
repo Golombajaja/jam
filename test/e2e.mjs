@@ -809,6 +809,7 @@ await test('TIDAL plays by itself on every phone: start, pause, seek, skip, auto
   await b.evaluate(() => window.__jam.room.seekTo(27000));
   await waitFor(async () => (await pb(a)).itemId === q[1].id, 'moved on by itself', 8000);
   await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1 && (await ytPos(a)) < 10000 && (await ytPos(b)) < 10000, 'next TIDAL song plays on both');
+  await waitFor(async () => (await b.getAttribute('#queue li.current', 'data-id')) === q[1].id, 'the queue marks the new song');
   // skip to a normal YouTube video and back
   await a.click('#btn-next');
   await waitFor(async () => (await a.evaluate(() => window.__yt.videoId)) === 'aaaaaaaaaaa' && (await b.evaluate(() => window.__yt.videoId)) === 'aaaaaaaaaaa', 'skipped to YouTube');

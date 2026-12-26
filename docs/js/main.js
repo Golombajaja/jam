@@ -238,7 +238,8 @@ async function enterRoom(code, name) {
     searchesUsedUp: youtubeSearchesUsedUp,
   });
   room.subscribe((data, key) => {
-    if (key === 'queue') { renderQueue(); fillMissingMeta(); }
+    if (key === 'queue') fillMissingMeta();
+    if (key !== 'members') renderQueue(); // also marks which song is playing
     if (key === 'members') renderMembers();
     renderNow();
     engine.tick();
