@@ -73,3 +73,17 @@ console.log('timeline: all passed');
   assert.equal(onTime.at, 12000 + T.START_LEAD_MS);
   console.log('timeline catch-up: passed');
 }
+{
+  // a song that plays to its end: the next one begins exactly then, whoever notices it and when
+  const q4 = T.sortedQueue({ a: { order: 1, durationMs: 11000 }, b: { order: 2 }, c: { order: 3 } });
+  const pb4 = T.startItem('a', 0); // at 1500
+  for (const now of [11200, 11900, 13500]) {
+    const n = T.advance(pb4, q4, 'a', now, 'me', 10400);
+    assert.equal(n.itemId, 'b'); assert.equal(n.at, 11900);
+  }
+  const sought = T.seek(pb4, 8000, 5000); // at 5300
+  assert.equal(T.advance(sought, q4, 'a', 7000, 'me', 10400).at, 7700, 'after a seek');
+  assert.equal(T.advance(pb4, T.sortedQueue({ a: { order: 1 } }), 'a', 11900, 'me', 10400).ended, true);
+  assert.equal(T.skipUnplayable(pb4, q4, 'a', 2000, 'me').at, 2000 + T.SKIP_LEAD_MS);
+  console.log('timeline gapless: passed');
+}

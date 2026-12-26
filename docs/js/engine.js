@@ -1,6 +1,7 @@
 // Keeps this phone's player in line with the shared timeline.
 import { serverNow } from './backend.js';
-import { expectedPosition } from './timeline.js';
+import { expectedPosition, nextItem } from './timeline.js';
+import { later } from './ticker.js';
 import { spotifyPlayableHere } from './spotifyAuth.js';
 
 const TICK_MS = 500;
@@ -18,7 +19,9 @@ export class Engine {
     this.searchesUsedUp = searchesUsedUp || (() => false);
     this.active = null;
     this.advancedFor = '';
-    this.timer = setInterval(() => this.tick(), TICK_MS);
+    this.beatAt = Date.now();
+    this.slack = 0;
+    this.stopBeat = later(() => this.beat(), TICK_MS);
     this.statusBySource = {};
   }
 
@@ -39,9 +42,19 @@ export class Engine {
     return { pb, item: this.room.itemById(pb.itemId) };
   }
 
+  // Browsers slow down the timers of a page in the background. `slack` is how late the next
+  // look may come, so that nothing important is left to a timer that fires too late.
+  beat() {
+    this.stopBeat = later(() => this.beat(), TICK_MS);
+    const gap = Date.now() - this.beatAt;
+    this.beatAt = Date.now();
+    this.slack = gap > TICK_MS + 150 ? Math.min(gap, 1000) : 0;
+    this.tick();
+  }
+
   tick() {
     const { pb, item } = this.current();
-    clearTimeout(this.wakeTimer);
+    this.stopWake?.();
     if (!item) {
       this.blockStatus = null;
       this.note = null;
@@ -63,13 +76,16 @@ export class Engine {
     this.blockStatus = can.ok ? null : can;
     this.note = note;
     if (can.ok) {
+      src.slack = this.slack;
+      if (this.handOver(pb, item, src, expected)) return;
       try {
         Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
       } catch (e) {
         console.warn('sync failed', e);
       }
-      const wake = src.wakeIn?.(expected, !!pb.playing);
-      if (wake != null && wake < TICK_MS) this.wakeTimer = setTimeout(() => this.tick(), wake);
+      const waits = [src.wakeIn?.(expected, !!pb.playing), this.handOverIn].filter((x) => x != null);
+      const wake = waits.length ? Math.min(...waits) : null;
+      if (wake != null && wake < TICK_MS) this.stopWake = later(() => this.tick(), wake);
     }
     this.emitStatus();
 
@@ -81,9 +97,38 @@ export class Engine {
     }
   }
 
-  moveOn(key, itemId) {
+  // The length that ends this item on every phone. The player knows it to the millisecond; the
+  // stored one is rounded to seconds. Only where some phones play the song in Spotify, the
+  // stored length of the Spotify song counts for all.
+  realLength(item, src) {
+    if (item.source === 'spotify' && this.spotifyConfigured) return 0;
+    return src.lengthMs?.(item.id) || 0;
+  }
+
+  // A locked phone lets a page run only while it plays sound: iPhones put it to sleep soon
+  // after the sound stops. So the next song is started while this one still sounds, just early
+  // enough to be heard when this one ends. Each phone does that by itself.
+  // Returns true if it moved on (everything is up to date then).
+  handOver(pb, item, src, expected) {
+    this.handOverIn = null;
+    if (!pb.playing || this.activeName !== 'youtube') return false;
+    const next = nextItem(this.room.queue, item.id);
+    if (!next || next.id === item.id) return false; // nothing follows: let the song end
+    const nextPlaysOn = this.route(next).name; // also looks up its YouTube version in good time
+    const length = this.realLength(item, src);
+    if (nextPlaysOn !== 'youtube' || !length || expected < length - 5000) return false;
+    const key = `${item.id}:${pb.rev}`;
+    if (this.advancedFor === key) return false;
+    this.handOverIn = src.handOverIn(length - expected);
+    if (this.handOverIn > this.slack) return false;
+    src.loadNow = true;
+    this.moveOn(key, item.id, length);
+    return this.current().item?.id !== item.id;
+  }
+
+  moveOn(key, itemId, lengthMs = 0) {
     this.advancedFor = key;
-    this.room.advanceFrom(itemId).catch((e) => {
+    this.room.advanceFrom(itemId, lengthMs).catch((e) => {
       console.warn('could not move on', e);
       setTimeout(() => { if (this.advancedFor === key) this.advancedFor = ''; }, 3000); // try again
     });
@@ -183,8 +228,10 @@ export class Engine {
     if (this.advancedFor === key) return;
     // Only trust "ended" near the real end, not after a stray stop.
     const expected = expectedPosition(pb, serverNow());
-    if (item.durationMs ? expected < item.durationMs - 5000 : expected < 5000) return;
-    this.moveOn(key, itemId);
+    const length = this.activeName === 'youtube' ? this.realLength(item, this.sources.youtube) : 0;
+    const near = length || item.durationMs;
+    if (near ? expected < near - 5000 : expected < 5000) return;
+    this.moveOn(key, itemId, length);
   }
 
   switchTo(name) {
@@ -195,8 +242,8 @@ export class Engine {
   }
 
   destroy() {
-    clearInterval(this.timer);
-    clearTimeout(this.wakeTimer);
+    this.stopBeat();
+    this.stopWake?.();
     this.switchTo(null);
     for (const s of Object.values(this.sources)) s.destroy?.();
   }
