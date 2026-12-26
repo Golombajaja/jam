@@ -1,0 +1,133 @@
+// Checks database.rules.json against the local Firebase emulator (database 9000, auth 9099):
+// unknown fields are refused, and only Jams unused for more than
+// 40 days can be listed or deleted.
+import assert from 'node:assert/strict';
+import { initializeApp } from 'firebase/app';
+import { getAuth, connectAuthEmulator, signInAnonymously } from 'firebase/auth';
+import {
+  getDatabase, connectDatabaseEmulator, ref, get, set, update, remove, push, serverTimestamp,
+  query, orderByValue, endAt, limitToFirst, goOffline,
+} from 'firebase/database';
+
+const NS = 'demo-jam-default-rtdb';
+const DAY = 24 * 60 * 60 * 1000;
+const STALE = 40 * DAY;
+
+const app = initializeApp({ apiKey: 'demo-key', projectId: 'demo-jam', databaseURL: `http://127.0.0.1:9000?ns=${NS}` });
+const auth = getAuth(app);
+connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+const db = getDatabase(app);
+connectDatabaseEmulator(db, '127.0.0.1', 9000);
+const { user } = await signInAnonymously(auth);
+const uid = user.uid;
+
+// Admin writes bypass the rules (the emulator accepts "Bearer owner").
+async function admin(path, value) {
+  const r = await fetch(`http://127.0.0.1:9000/${path}.json?ns=${NS}`, {
+    method: value === null ? 'DELETE' : 'PUT',
+    headers: { Authorization: 'Bearer owner' },
+    body: value === null ? undefined : JSON.stringify(value),
+  });
+  assert.ok(r.ok, `admin write ${path}: ${r.status}`);
+}
+async function adminGet(path) {
+  const r = await fetch(`http://127.0.0.1:9000/${path}.json?ns=${NS}`, { headers: { Authorization: 'Bearer owner' } });
+  return r.json();
+}
+
+const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function code() {
+  return Array.from({ length: 6 }, () => CHARS[Math.floor(Math.random() * CHARS.length)]).join('');
+}
+
+async function allowed(p) { await p; }
+async function refused(p, what) {
+  await assert.rejects(p, /permission[_ ]denied/i, `should be refused: ${what}`);
+}
+
+function createRoom(c) {
+  return update(ref(db), { [`rooms/${c}/meta`]: { createdAt: Date.now(), createdBy: uid }, [`activity/${c}`]: serverTimestamp() });
+}
+const song = { source: 'youtube', ref: 'dQw4w9WgXcQ', order: 1, title: 'A song', addedBy: 'x', addedByName: 'Ann', addedAt: 1 };
+
+let failures = 0;
+async function test(name, fn) {
+  try { await fn(); console.log(`✓ ${name}`); } catch (e) { failures++; console.log(`✗ ${name}\n  ${e.stack}`); }
+}
+
+const room = code();
+
+await test('A Jam is created together with its activity time, and a taken code is refused', async () => {
+  await allowed(createRoom(room));
+  const a = (await adminGet(`activity/${room}`));
+  assert.ok(Math.abs(a - Date.now()) < 60000, 'activity is the server time');
+  await refused(createRoom(room), 'creating a Jam whose code is taken');
+  await refused(set(ref(db, `rooms/${code()}/meta`), { createdAt: 1, createdBy: uid }), 'a Jam without an activity entry');
+  await refused(set(ref(db, `rooms/${code()}/queue/x`), song), 'a song in a Jam that does not exist');
+});
+
+await test('Normal use still works: join, add, move, play, mark unplayable, remove, leave', async () => {
+  await allowed(set(ref(db, `rooms/${room}/members/${uid}`), { name: 'Ann', joinedAt: 1, spotify: false }));
+  await allowed(update(ref(db, `rooms/${room}/members/${uid}`), { spotify: true }));
+  const r = push(ref(db, `rooms/${room}/queue`));
+  await allowed(set(r, { ...song, ytMatch: 'none', durationMs: 200000, thumb: 'https://i.ytimg.com/x.jpg' }));
+  await allowed(update(ref(db, `rooms/${room}/queue`), { [`${r.key}/order`]: 2 }));
+  await allowed(update(ref(db, `rooms/${room}/queue/${r.key}`), { unplayable: 'blocked' }));
+  await allowed(set(ref(db, `rooms/${room}/playback`), { itemId: r.key, playing: true, positionMs: 0, at: 1, rev: 1, ended: false, by: uid }));
+  await allowed(set(ref(db, `activity/${room}`), serverTimestamp()));
+  await allowed(remove(ref(db, `rooms/${room}/queue/${r.key}`)));
+  await allowed(remove(ref(db, `rooms/${room}/members/${uid}`)));
+});
+
+await test('Unknown fields are refused at every level', async () => {
+  await refused(set(ref(db, `rooms/${room}/junk`), 'x'), 'unknown room field');
+  await refused(set(ref(db, `rooms/${room}/queue/a`), { ...song, junk: 'x' }), 'unknown song field');
+  await refused(set(ref(db, `rooms/${room}/members/${uid}`), { name: 'Ann', junk: 'x' }), 'unknown member field');
+  await refused(set(ref(db, `rooms/${room}/playback`), { itemId: 'a', playing: true, positionMs: 0, at: 1, rev: 1, junk: 1 }), 'unknown playback field');
+  await refused(set(ref(db, `rooms/${room}/meta/junk`), 'x'), 'changing meta');
+  await refused(set(ref(db, `junk/x`), 'x'), 'unknown top-level path');
+  await refused(set(ref(db, `rooms/${room}/queue/a`), { ...song, title: 'x'.repeat(201) }), 'over-long title');
+});
+
+await test('Other people, deleting playback, or wiping an active Jam are refused', async () => {
+  await refused(set(ref(db, `rooms/${room}/members/someone-else`), { name: 'Bob' }), 'writing another member');
+  await refused(remove(ref(db, `rooms/${room}/playback`)), 'deleting playback');
+  await refused(remove(ref(db, `rooms/${room}`)), 'deleting an active Jam');
+  await refused(update(ref(db), { [`rooms/${room}`]: null, [`activity/${room}`]: null }), 'deleting an active Jam with its activity');
+  await refused(set(ref(db, `activity/${room}`), Date.now() - 41 * DAY), 'back-dating a Jam');
+  await refused(set(ref(db, `activity/${code()}`), serverTimestamp()), 'activity for a Jam that does not exist');
+});
+
+await test('Only Jams unused for more than 40 days can be listed and deleted', async () => {
+  const old = code();
+  const young = code();
+  const now = Date.now();
+  await admin(`rooms/${old}`, { meta: { createdAt: now - 50 * DAY, createdBy: 'x' } });
+  await admin(`activity/${old}`, now - 41 * DAY);
+  await admin(`rooms/${young}`, { meta: { createdAt: now - 50 * DAY, createdBy: 'x' } });
+  await admin(`activity/${young}`, now - 39 * DAY);
+
+  await refused(get(query(ref(db, 'activity'), orderByValue(), endAt(now), limitToFirst(20))), 'listing recent Jams');
+  await refused(get(query(ref(db, 'activity'), orderByValue(), endAt(now - 39 * DAY + 0.5), limitToFirst(20))), 'listing 39-day-old Jams');
+  await refused(get(query(ref(db, 'activity'), orderByValue(), endAt(now - STALE - 3600000.5), limitToFirst(100))), 'listing more than 20 at once');
+  await refused(get(ref(db, 'activity')), 'listing everything');
+  const s = await get(query(ref(db, 'activity'), orderByValue(), endAt(now - STALE - 3600000.5), limitToFirst(20)));
+  const keys = [];
+  s.forEach((c) => { keys.push(c.key); });
+  assert.ok(keys.includes(old), 'the 41-day-old Jam is listed');
+  assert.ok(!keys.includes(young), 'the 39-day-old Jam is not listed');
+
+  await refused(update(ref(db), { [`rooms/${young}`]: null, [`activity/${young}`]: null }), 'deleting a 39-day-old Jam');
+  await refused(remove(ref(db, `rooms/${old}`)), 'deleting an old Jam but keeping its activity entry');
+  await refused(remove(ref(db, `activity/${old}`)), 'deleting an activity entry but keeping its Jam');
+  await allowed(update(ref(db), { [`rooms/${old}`]: null, [`activity/${old}`]: null }));
+  assert.equal(await adminGet(`rooms/${old}`), null);
+  assert.ok(await adminGet(`rooms/${young}`), 'the 39-day-old Jam is still there');
+  await admin(`rooms/${young}`, null);
+  await admin(`activity/${young}`, null);
+});
+
+goOffline(db);
+if (failures) { console.log(`\n${failures} rules test(s) failed`); process.exit(1); }
+console.log('rules: all passed');
+process.exit(0);

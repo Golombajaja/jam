@@ -2,13 +2,17 @@
 import {
   initializeApp, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, signInAnonymously, onAuthStateChanged, connectAuthEmulator,
   getDatabase, ref, get, set, update, remove, push, onValue, onDisconnect,
-  runTransaction, connectDatabaseEmulator,
+  runTransaction, connectDatabaseEmulator, serverTimestamp, query, orderByValue, endAt, limitToFirst,
 } from '../vendor/firebase.mjs';
 import { CONFIG } from './config.js';
 import * as T from './timeline.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
+
+// A Jam nobody has opened for this long is deleted. database.rules.json enforces the same limit.
+export const STALE_MS = 40 * 24 * 60 * 60 * 1000;
+const TOUCH_EVERY_MS = 6 * 60 * 60 * 1000;
 
 let db, auth, uid;
 let offset = 0;
@@ -75,14 +79,44 @@ function newCode() {
   return Array.from(a, (n) => CODE_CHARS[n % CODE_CHARS.length]).join('');
 }
 
+// The room and its entry in `activity` (server time of the last visit) are written together.
+// The rules refuse the write if the code is already taken, so a refusal just means "try another code".
 export async function createRoom() {
   for (let i = 0; i < 5; i++) {
     const code = newCode();
-    const r = ref(db, `rooms/${code}/meta`);
-    const res = await runTransaction(r, (cur) => (cur ? undefined : { createdAt: serverNow(), createdBy: uid }));
-    if (res.committed) return code;
+    try {
+      await update(ref(db), {
+        [`rooms/${code}/meta`]: { createdAt: serverNow(), createdBy: uid },
+        [`activity/${code}`]: serverTimestamp(),
+      });
+    } catch {
+      continue;
+    }
+    cleanupOldRooms();
+    return code;
   }
   throw new Error('Could not create a Jam. Please try again.');
+}
+
+// Free clean-up without a server: whenever someone starts a Jam, their phone deletes up to
+// 20 Jams that nobody has opened for more than 40 days. The rules only let anyone list and
+// delete those, so active Jams stay private and can't be deleted this way.
+export async function cleanupOldRooms() {
+  try {
+    // An hour of slack for clock differences. The extra half millisecond is needed: the rules
+    // compare this number with `now`, and the database only compares a query bound with it
+    // when the bound is not a whole number.
+    const cutoff = Math.floor(serverNow()) - STALE_MS - 60 * 60 * 1000 - 0.5;
+    const old = await get(query(ref(db, 'activity'), orderByValue(), endAt(cutoff), limitToFirst(20)));
+    const jobs = [];
+    old.forEach((c) => {
+      if (CODE_RE.test(c.key)) jobs.push(update(ref(db), { [`rooms/${c.key}`]: null, [`activity/${c.key}`]: null }).catch(() => {}));
+    });
+    await Promise.all(jobs);
+    return jobs.length;
+  } catch {
+    return 0; // best-effort: never let clean-up get in the way of starting a Jam
+  }
 }
 
 export async function roomExists(code) {
@@ -114,7 +148,16 @@ export class Room {
       if (!connected) return;
       await onDisconnect(memberRef).remove();
       await set(memberRef, { name: this.name, joinedAt: serverNow(), ...this.services });
+      this.touch();
     }));
+    // Keep the Jam marked as in use while this phone has it open.
+    const timer = setInterval(() => this.touch(), TOUCH_EVERY_MS);
+    this.unsubs.push(() => clearInterval(timer));
+  }
+
+  // Records "someone used this Jam just now", which keeps it from being cleaned up.
+  touch() {
+    return set(ref(db, `activity/${this.code}`), serverTimestamp()).catch(() => {});
   }
 
   async setServices(services) {
@@ -162,6 +205,7 @@ export class Room {
       ...item, order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
     }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
     await set(newRef, clean);
+    this.touch();
     // Nothing playing (new Jam, or the queue had ended)? Start the new song.
     await this.transition((pb, now) =>
       (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid) : null));

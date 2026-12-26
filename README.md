@@ -31,11 +31,18 @@ a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app 
   from Firebase's server clock and nudges its own player if it is off. Changes are made in
   transactions, so two people pressing Next at once skip one song.
 - New songs start 1.5 s in the future (15 s for TIDAL), so every phone can buffer and starts together.
+- Clean-up without a server (free on the Spark plan): `activity/<CODE>` holds the server time
+  someone last had the Jam open (refreshed on join, when a song is added, and every 6 hours while
+  open). Whenever someone starts a Jam, their phone deletes up to 20 Jams unused for more than
+  40 days. The rules let anyone list and delete only those, so active Jams stay private.
+- `database.rules.json` refuses unknown fields everywhere, so nothing but the app's own data can
+  be stored, and an active Jam can't be wiped as a whole.
 
 ## Setup
 
 1. Firebase: create a project, enable Authentication → Anonymous, create a Realtime Database,
-   paste `database.rules.json` into its Rules tab, register a web app and copy `firebaseConfig`.
+   deploy the rules (`npx firebase deploy --only database --project <project-id>`, or paste
+   `database.rules.json` into its Rules tab), register a web app and copy `firebaseConfig`.
 2. Spotify: create an app at developer.spotify.com/dashboard (Web API), add the redirect URI
    `https://<github-user>.github.io/jam/`, and add each listener under User Management.
 3. `node tools/configure.mjs --firebase '<firebaseConfig>' --spotify <clientId> [--youtube <key>]`
@@ -47,7 +54,7 @@ a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app 
 npm install
 npx firebase emulators:start --only database,auth --project demo-jam   # needs Java 21+
 node test/serve.mjs docs 8080
-node test/links.test.mjs && node test/timeline.test.mjs && node test/e2e.mjs
+npm test   # links, timeline, database rules, end-to-end
 ```
 
 The end-to-end tests run several simulated phones (iPhone and Android sizes) in one Jam
