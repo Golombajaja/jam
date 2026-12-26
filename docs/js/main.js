@@ -4,16 +4,17 @@ import { CONFIG } from './config.js';
 import {
   initBackend, backendConfigured, createRoom, roomExists, Room, serverNow, myUid, onConnectionChange, CODE_RE,
 } from './backend.js';
-import { parseLink } from './links.js';
+import { parseLink, tidalUrl } from './links.js';
 import { expectedPosition } from './timeline.js';
 import { Engine } from './engine.js';
-import { lookup, search, searchAvailable, findYouTubeMatch } from './meta.js';
+import {
+  lookup, search, searchAvailable, findYouTubeMatch, knownTidal, forgetTidal, youtubeSearchesUsedUp, searchesBackAt,
+} from './meta.js';
 import {
   spotifyConfigured, spotifyLoggedIn, startSpotifyLogin, finishSpotifyLogin, spotifyLogout,
 } from './spotifyAuth.js';
 import { YouTubeSource } from './sources/youtube.js';
 import { SpotifySource, spotifyTrackMeta } from './sources/spotify.js';
-import { TidalSource, tidalUrl } from './sources/tidal.js';
 import { FakeSource } from './sources/fake.js';
 
 const $ = (id) => document.getElementById(id);
@@ -133,12 +134,26 @@ function safeJson(s) {
 
 // ---------------------------------------------------------------- home & name
 
+const CANT_CONNECT = 'Jam can’t connect right now. Check your internet and try again.';
+
+// Without a connection Firebase can wait forever, which looks like a button that does nothing.
+function orGiveUp(promise, ms = 15000) {
+  let t;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { t = setTimeout(() => reject(new Error('timed out')), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+
 let pendingCode = null; // null = creating a new Jam
 
 function askName(code) {
   pendingCode = code;
   $('name-title').textContent = code ? `Join Jam ${code}` : 'Start a Jam';
   $('btn-name').textContent = code ? 'Join' : 'Start';
+  $('name-intro').textContent = code
+    ? 'You’ll hear the same music as everyone in this Jam, on this phone. No account needed. Your name is shown to the others.'
+    : 'Your friends see this name. No account needed.';
   $('name-input').value = localStorage.getItem(LS.name) || '';
   show('name');
   setTimeout(() => $('name-input').focus(), 50);
@@ -150,17 +165,20 @@ async function onNameSubmit(e) {
   if (!name) return;
   localStorage.setItem(LS.name, name);
   $('btn-name').disabled = true;
+  const label = $('btn-name').textContent;
+  $('btn-name').textContent = 'Connecting…';
   try {
-    await initBackend();
+    await orGiveUp(initBackend());
     let code = pendingCode;
-    if (!code) code = await createRoom();
+    if (!code) code = await orGiveUp(createRoom());
     await enterRoom(code, name);
   } catch (err) {
     console.error(err);
-    toast(err.message || 'Something went wrong. Please try again.');
+    toast(CANT_CONNECT, 5000);
     show(pendingCode ? 'name' : 'home');
   } finally {
     $('btn-name').disabled = false;
+    $('btn-name').textContent = label;
   }
 }
 
@@ -174,12 +192,12 @@ function onJoinSubmit(e) {
 // ---------------------------------------------------------------- room
 
 async function enterRoom(code, name) {
-  await initBackend();
-  if (!(await roomExists(code))) {
+  await orGiveUp(initBackend());
+  if (!(await orGiveUp(roomExists(code)))) {
     localStorage.removeItem(LS.room);
     setUrlRoom(null);
     show('home');
-    toast(`There is no Jam with the code ${code}.`, 4000);
+    toast(`There is no Jam with the code ${code}. Check the code, or ask for a new link.`, 5000);
     return;
   }
   room = new Room(code);
@@ -193,10 +211,12 @@ async function enterRoom(code, name) {
     youtube: new YouTubeSource({
       mount: $('yt-mount'),
       onEnded: (id) => engine?.ended(id),
-      // For a Spotify song playing as its YouTube version, only the length is useful.
-      onMeta: (id, m) => room.fillMeta(id, room.itemById(id)?.source === 'spotify' ? { durationMs: m.durationMs } : m),
+      // For a Spotify or TIDAL song playing as its YouTube version, only the length is useful.
+      onMeta: (id, m) => room.fillMeta(id, room.itemById(id)?.source === 'youtube' ? m : { durationMs: m.durationMs }),
       onUnplayable: (id, reason) => {
-        if (room.itemById(id)?.source === 'spotify') { room.setMatch(id, 'none'); return; }
+        const it = room.itemById(id);
+        if (it?.source === 'spotify') { room.setMatch(id, 'none'); return; }
+        if (it?.source === 'tidal') forgetTidal(it.ref);
         toast(`Skipped: ${reason}`, 4000);
         room.markUnplayable(id, reason);
       },
@@ -206,7 +226,6 @@ async function enterRoom(code, name) {
       onStatus: (s) => engine?.sourceStatus('spotify', s),
       onMeta: (id, m) => room.fillMeta(id, m),
     }),
-    tidal: new TidalSource({ onStatus: (s) => engine?.sourceStatus('tidal', s) }),
   };
   if (TEST) {
     sources.fake = new FakeSource({ onEnded: (id) => engine?.ended(id), onMeta: (id, m) => room.fillMeta(id, m) });
@@ -216,9 +235,11 @@ async function enterRoom(code, name) {
     needMatch,
     spotifyConfigured: spotifyConfigured(),
     canMatch: !!CONFIG.youtubeApiKey,
+    searchesUsedUp: youtubeSearchesUsedUp,
   });
   room.subscribe((data, key) => {
-    if (key === 'queue') { renderQueue(); fillMissingMeta(); }
+    if (key === 'queue') fillMissingMeta();
+    if (key !== 'members') renderQueue(); // also marks which song is playing
     if (key === 'members') renderMembers();
     renderNow();
     engine.tick();
@@ -249,13 +270,20 @@ async function leaveRoom() {
   show('home');
 }
 
-// A Spotify song reached a phone without Spotify Premium and has no YouTube version yet.
+// A song that this phone plays as its YouTube version has none yet: a Spotify song on a
+// phone without Spotify Premium, or a TIDAL song added with an older version of Jam.
 const matching = new Set();
 async function needMatch(item) {
   if (matching.has(item.id)) return;
   matching.add(item.id);
-  const m = item.title ? await findYouTubeMatch(item) : 'none';
-  if (m === null) { setTimeout(() => matching.delete(item.id), 15000); return; } // retry later
+  const m = item.title && item.ytMatch !== 'none' ? await findYouTubeMatch(item) : 'none';
+  if (m === null) { setTimeout(() => matching.delete(item.id), youtubeSearchesUsedUp() ? 300000 : 15000); return; } // retry later
+  if (item.source === 'tidal' && m === 'none') {
+    const reason = 'No YouTube version of this TIDAL song was found.';
+    toast(`Skipped: ${reason}`, 4000);
+    await room?.markUnplayable(item.id, reason);
+    return;
+  }
   await room?.setMatch(item.id, m);
 }
 
@@ -293,7 +321,7 @@ function renderNow() {
 
   if (!it) {
     $('now-title').textContent = pb?.ended ? 'The queue has ended' : 'Nothing playing';
-    $('now-sub').textContent = pb?.ended ? 'Add a song to keep the Jam going' : 'Add a song to start the Jam';
+    $('now-sub').textContent = pb?.ended ? 'Add a song to keep the Jam going' : 'Add a song and invite your friends';
     $('art').hidden = true;
     $('art-empty').hidden = false;
     $('seek').disabled = true;
@@ -301,11 +329,11 @@ function renderNow() {
   }
   $('now-title').textContent = itemTitle(it);
   $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
-  const isVideo = it.source === 'youtube';
+  const isVideo = it.source === 'youtube' || it.source === 'tidal'; // TIDAL plays as its YouTube version
   $('art').hidden = isVideo || !it.thumb;
   $('art-empty').hidden = isVideo || !!it.thumb;
   if (!isVideo && it.thumb && $('art').getAttribute('src') !== it.thumb) $('art').src = it.thumb;
-  $('seek').disabled = !it.durationMs || it.source === 'tidal';
+  $('seek').disabled = !it.durationMs;
 }
 
 // Runs continuously: progress bar and countdown.
@@ -490,11 +518,7 @@ function renderStatus(s) {
   link.hidden = true;
   btn.hidden = true;
   link.target = '_blank'; // the spotify: app link below must open in place instead
-  if (s.link) {
-    link.hidden = false;
-    link.href = s.link;
-    link.textContent = 'Open in TIDAL';
-  } else if (s.action === 'start-sound') {
+  if (s.action === 'start-sound') {
     btn.hidden = false;
     btn.textContent = 'Start sound';
     btn.onclick = () => engine?.kick();
@@ -557,39 +581,63 @@ function openAdd() {
   $('results').replaceChildren();
   $('tidal-extra').hidden = true;
   $('tidal-title').value = '';
-  $('tidal-length').value = '';
   const s = searchAvailable();
-  const what = [s.spotify && 'Spotify', s.youtube && 'YouTube'].filter(Boolean).join(' and ');
-  $('add-input').placeholder = what ? `Search ${what}, or paste a link` : 'Paste a link';
+  $('add-input').placeholder = s.youtube ? 'Song name or link' : s.spotify ? 'Search Spotify, or paste a link' : 'Paste a link';
+  $('add-help').hidden = false;
+  updateAddButton();
   openDialog('dlg-add');
   setTimeout(() => $('add-input').focus(), 50);
 }
 
+const isLink = (v) => !!parseLink(v).source || /^https?:|^spotify:/i.test(v);
+
+// Words are searched for, links are added: the button says which one it does.
+function updateAddButton() {
+  const v = $('add-input').value.trim();
+  const s = searchAvailable();
+  const canSearch = s.spotify || s.youtube;
+  $('btn-add-submit').textContent = canSearch && !isLink(v) && !(TEST && /^fake:/.test(v)) ? 'Search' : 'Add';
+}
+
+function showAddError(text) {
+  $('add-error').textContent = text;
+  $('add-error').hidden = false;
+}
+
 function onAddInput() {
+  updateAddButton();
   const v = $('add-input').value.trim();
   $('add-error').hidden = true;
   const parsed = parseLink(v);
-  // TIDAL: name and length. Spotify without Spotify connected: name helps find the YouTube version.
+  // The name finds the YouTube version. TIDAL always needs it; Spotify only without Spotify connected.
   const spotifyName = parsed.source === 'spotify' && !spotifyLoggedIn() && !!CONFIG.youtubeApiKey;
   $('tidal-extra').hidden = parsed.source !== 'tidal' && !spotifyName;
-  $('tidal-length').hidden = parsed.source !== 'tidal';
   $('tidal-hint').textContent = parsed.source === 'tidal'
-    ? 'Add the length shown in TIDAL and the Jam moves on to the next song by itself.'
+    ? 'Type the song and artist. Jam then plays its YouTube version on every phone.'
     : 'Optional: song and artist, if the song name doesn’t show up by itself.';
-  $('tidal-title').placeholder = parsed.source === 'tidal' ? 'Song name (optional)' : 'Song – Artist (optional)';
+  $('tidal-title').placeholder = parsed.source === 'tidal' ? 'Song – Artist' : 'Song – Artist (optional)';
+  if (parsed.source === 'tidal' && !$('tidal-title').value) $('tidal-title').value = knownTidal(parsed.ref)?.title || '';
   clearTimeout(searchTimer);
   const s = searchAvailable();
-  if (!v || parsed.source || /^https?:|^spotify:/i.test(v) || !(s.spotify || s.youtube)) {
+  if (!v || isLink(v) || !(s.spotify || s.youtube)) {
+    searchSeq++; // a search still on its way no longer matters
     $('results').replaceChildren();
     return;
   }
-  searchTimer = setTimeout(() => runSearch(v), 350);
+  // YouTube searches are few and shared by everyone, so they wait for the Search button.
+  if (!s.youtube) searchTimer = setTimeout(() => runSearch(v), 350);
 }
 
 async function runSearch(q) {
   const seq = ++searchSeq;
-  const res = await search(q);
+  $('btn-add-submit').disabled = true;
+  const { results: res, usedUp, failed } = await search(q);
+  $('btn-add-submit').disabled = false;
   if (seq !== searchSeq) return;
+  $('add-help').hidden = res.length > 0;
+  if (usedUp) showAddError(`Today’s YouTube searches are used up (everyone using Jam shares them). They come back around ${searchesBackAt()}. Until then, paste a YouTube link.`);
+  else if (failed) showAddError('The search didn’t work. Check your internet and try again, or paste a link.');
+  else if (!res.length) showAddError('Nothing found. Try other words, or paste a link.');
   $('results').replaceChildren(...res.map((r) => {
     const li = document.createElement('li');
     li.className = 'qitem';
@@ -624,28 +672,42 @@ async function onAddSubmit(e) {
   const parsed = parseLink(v);
   if (parsed.error && !(TEST && /^fake:\d+$/.test(v))) {
     const s = searchAvailable();
-    if ((s.spotify || s.youtube) && !/^https?:|^spotify:/i.test(v)) { runSearch(v); return; }
-    $('add-error').textContent = parsed.error;
-    $('add-error').hidden = false;
+    if ((s.spotify || s.youtube) && !/^https?:|^spotify:/i.test(v)) { $('add-error').hidden = true; $('add-input').blur(); runSearch(v); return; }
+    showAddError(parsed.error);
     return;
   }
-  const lengthText = $('tidal-length').value.trim();
-  const durationMs = parseLength(lengthText);
-  if (parsed.source === 'tidal' && lengthText && !durationMs) {
-    $('add-error').textContent = 'Write the length like 3:45, or leave it empty.';
-    $('add-error').hidden = false;
-    return;
-  }
-  const ok = await addFromText(v, { title: $('tidal-title').value.trim(), durationMs });
+  const ok = await addFromText(v, { title: $('tidal-title').value.trim() });
   if (ok) closeDialog('dlg-add');
 }
 
-// "3:45" or "1:02:03" → milliseconds; anything else → 0
-export function parseLength(t) {
-  const m = /^(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)$/.exec(t || '');
-  if (!m) return 0;
-  const ms = ((Number(m[1] || 0) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000;
-  return ms >= 10000 ? ms : 0;
+// The song can't be added without a (better) name: explain it in the Add sheet, which is
+// opened with the link filled in if the song was shared from another app.
+function askForName(link, msg) {
+  const wasOpen = $('dlg-add').open;
+  if (!wasOpen) {
+    openAdd();
+    $('add-input').value = link;
+    onAddInput();
+  }
+  $('tidal-extra').hidden = false;
+  showAddError(msg);
+  if (wasOpen) $('tidal-title').focus();
+  else setTimeout(() => $('tidal-title').focus(), 60); // after openAdd's own focus
+}
+
+function lookupFailed(service) {
+  return youtubeSearchesUsedUp()
+    ? `${service} songs need a YouTube search, and today’s are used up. They come back around ${searchesBackAt()}. Until then, paste a YouTube link.`
+    : `Jam couldn’t look up this ${service} song. Check your internet and try again, or paste a YouTube link.`;
+}
+
+// Why a TIDAL song can't be added, or '' if it can. Without a YouTube version nobody would hear it.
+function tidalProblem(meta) {
+  if (!CONFIG.youtubeApiKey) return 'This copy of Jam can’t play TIDAL songs, because YouTube search isn’t set up.';
+  if (!meta.title) return 'TIDAL doesn’t share the song’s name. Type the song and artist, then tap Add.';
+  if (meta.ytMatch === 'none') return 'No YouTube version was found. Check the song and artist, then tap Add.';
+  if (!meta.ytMatch) return lookupFailed('TIDAL');
+  return '';
 }
 
 async function addFromText(text, extra) {
@@ -655,16 +717,17 @@ async function addFromText(text, extra) {
   const meta = await lookup(parsed, extra);
   if (meta.source === 'spotify' && !meta.title && CONFIG.youtubeApiKey && !spotifyLoggedIn()) {
     // Without a name the YouTube version can't be found: ask for it instead of adding a silent song.
-    const msg = 'Spotify didn’t share this song’s name. Type the song and artist, then tap Add.';
-    if ($('dlg-add').open) {
-      $('tidal-extra').hidden = false;
-      $('tidal-length').hidden = true;
-      $('add-error').textContent = msg;
-      $('add-error').hidden = false;
-      $('tidal-title').focus();
-    } else {
-      toast(msg, 5000);
-    }
+    askForName(text, 'Spotify didn’t share this song’s name. Type the song and artist, then tap Add.');
+    return false;
+  }
+  const problem = meta.source === 'tidal' ? tidalProblem(meta) : '';
+  if (problem) { askForName(text, problem); return false; }
+  if (meta.source === 'spotify' && CONFIG.youtubeApiKey && !spotifyConfigured() && (!meta.ytMatch || meta.ytMatch === 'none')) {
+    // Nobody here could hear it: say so now instead of adding a silent song.
+    const msg = meta.ytMatch === 'none'
+      ? 'No YouTube version of this Spotify song was found, so it can’t play in Jam. Try a YouTube link instead.'
+      : lookupFailed('Spotify');
+    if ($('dlg-add').open) showAddError(msg); else toast(msg, 6000);
     return false;
   }
   await room.addItem(meta);
@@ -760,6 +823,10 @@ function wireStaticUi() {
   $('item-up').addEventListener('click', () => moveBy(-1));
   $('item-down').addEventListener('click', () => moveBy(1));
   $('item-remove').addEventListener('click', () => { room.removeItem(menuItemId); closeDialog('dlg-item'); });
+  $('help-spotify').textContent = !CONFIG.youtubeApiKey
+    ? 'Needs Spotify Premium, connected in Jam.'
+    : `Paste a song link and Jam plays its YouTube version, no Spotify account needed.${spotifyConfigured() ? ' Phones with Spotify Premium connected play it in Spotify.' : ''}`;
+  for (const b of document.querySelectorAll('[data-help]')) b.addEventListener('click', () => openDialog('dlg-help'));
   for (const b of document.querySelectorAll('[data-close]')) {
     b.addEventListener('click', () => b.closest('dialog').close());
   }
@@ -791,5 +858,5 @@ if ('serviceWorker' in navigator && !TEST) {
 boot().catch((e) => {
   console.error(e);
   show('home');
-  toast('Jam could not start. Check your connection and reload.', 6000);
+  toast('Jam could not start. Check your internet, then close this page and open it again.', 6000);
 });

@@ -15,6 +15,7 @@ ok('Song by X https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=1', 'spot
 ok('https://tidal.com/browse/track/77646169', 'tidal', '77646169');
 ok('https://tidal.com/track/77646169/u', 'tidal', '77646169');
 ok('https://listen.tidal.com/track/77646169', 'tidal', '77646169');
+ok('https://link.tidal.com/AbCd123', 'tidal', 'AbCd123');
 bad(''); bad('hello'); bad('https://open.spotify.com/album/4cOdK2wGLETKBW3PvgPWqT');
 bad('https://spotify.link/abc'); bad('https://www.youtube.com/playlist?list=PL1'); bad('https://example.com/x');
 bad('https://youtu.be/short');

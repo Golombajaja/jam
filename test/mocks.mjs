@@ -21,7 +21,10 @@ export async function installYouTubeData(context, calls = []) {
     const u = new URL(route.request().url());
     calls.push(u.pathname.split('/').pop() + ':' + (u.searchParams.get('q') || u.searchParams.get('id')));
     const cors = { 'Access-Control-Allow-Origin': '*' };
-    if (u.searchParams.get('key') !== 'test-yt-key') return route.fulfill({ status: 403, headers: cors, body: '{}' });
+    // the day's searches are used up; looking up a pasted video still works
+    if (u.searchParams.get('key') === 'used-up-key') {
+      if (u.pathname.endsWith('/search')) return route.fulfill({ status: 403, headers: cors, contentType: 'application/json', body: JSON.stringify({ error: { code: 403, errors: [{ reason: 'quotaExceeded' }] } }) });
+    } else if (u.searchParams.get('key') !== 'test-yt-key') return route.fulfill({ status: 403, headers: cors, body: '{}' });
     if (u.pathname.endsWith('/search')) {
       const q = u.searchParams.get('q') || '';
       const ids = /nothing/i.test(q) ? [] : Object.keys(VIDEOS);
@@ -40,7 +43,7 @@ export async function installYouTubeData(context, calls = []) {
 // sound starts (iPhone autoplay rules); NOEMBEDxxxx returns error 150.
 export const YT_MOCK = `
 (() => {
-  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120 };
+  const DUR = { dQw4w9WgXcQ: 30, aaaaaaaaaaa: 12, bbbbbbbbbbb: 20, LONGLONGLON: 120, TOPICAUDIO1: 30 };
   const S = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
   class Player {
     constructor(el, opts) {
