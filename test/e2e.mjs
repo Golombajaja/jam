@@ -10,9 +10,9 @@ const only = process.argv[2];
 let failures = 0;
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
 
-async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '' } = {}) {
+async function phone(name, deviceName, { spotify, ytBlock = false, ytSlow = false, ytKey = '', tidalLookup = '' } = {}) {
   const context = await browser.newContext({ ...devices[deviceName], serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
-  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey) }));
+  await context.route('**/jam/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: testConfig(ytKey, tidalLookup) }));
   const ytData = [];
   await installYouTubeData(context, ytData);
   await context.route('https://www.youtube.com/iframe_api', (r) => r.fulfill({ contentType: 'text/javascript', body: YT_MOCK }));
@@ -819,7 +819,7 @@ await test('TIDAL plays by itself on every phone: start, pause, seek, skip, auto
   await closeAll(a, b);
 });
 
-await test('TIDAL: asks for the name, explains a missing version, remembers songs, takes short links', async () => {
+await test('TIDAL: asks for the name, explains a missing version, remembers songs', async () => {
   const a = await phone('A', 'Pixel 7', { ytKey: 'test-yt-key' });
   await startJam(a, 'Ana');
   const searches = () => a.ytData.filter((x) => x.startsWith('search:')).length;
@@ -845,17 +845,101 @@ await test('TIDAL: asks for the name, explains a missing version, remembers song
   await a.click('#form-add button[type=submit]');
   await waitFor(async () => !(await inDialog()), 'added again');
   assert.equal(searches(), before, 'no second YouTube search for the same song');
-  // Android share sheet with a short link: the Add sheet opens with the link, only the name is missing
-  await a.goto(`${BASE}?test=1&emu=127.0.0.1:9000&text=${encodeURIComponent('https://link.tidal.com/AbCd123')}`);
+  // Android share sheet: the Add sheet opens with the link, only the name is missing
+  await a.goto(`${BASE}?test=1&emu=127.0.0.1:9000&text=${encodeURIComponent('https://tidal.com/track/334')}`);
   await a.waitForSelector('#dlg-add[open]');
-  await waitFor(async () => (await a.inputValue('#add-input')).includes('link.tidal.com/AbCd123'), 'link kept');
+  await waitFor(async () => (await a.inputValue('#add-input')).includes('tidal.com/track/334'), 'link kept');
   await a.fill('#tidal-title', SONG);
   await a.click('#form-add button[type=submit]');
-  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 3, 'short link added');
-  await a.click('#queue li >> nth=2');
-  assert.equal(await a.getAttribute('#item-open', 'href'), 'https://link.tidal.com/AbCd123');
+  await waitFor(async () => (await a.evaluate(() => window.__jam.room.queue.length)) === 3, 'shared song added');
   noErrors(a);
   await closeAll(a);
+});
+
+// The TIDAL lookup and YouTube, with a studio, a live and a remix version of the same song.
+async function installTidalWorld(page) {
+  const calls = { lookup: 0, search: [] };
+  const SONGS = {
+    1: { title: 'Song X', version: '', isrc: 'AAA000000001', durationMs: 30000 },
+    2: { title: 'Song X', version: 'Live', isrc: 'AAA000000002', durationMs: 31000 },
+    3: { title: 'Song X', version: 'Some DJ Remix', isrc: 'AAA000000003', durationMs: 30000 },
+    4: { title: 'Song X', version: 'Demo', isrc: 'AAA000000004', durationMs: 30000 },
+  };
+  const label = (title, album) => `Provided to YouTube by Label\n\n${title} · Band\n\n${album}\n\n℗ 2020 Label`;
+  const VIDEOS = {
+    studioaudio: ['Song X', 'Band - Topic', 'PT30S', label('Song X', 'Album')],
+    liveaudio01: ['Song X (Live)', 'Band - Topic', 'PT31S', label('Song X (Live)', 'Album')],
+    remixaudio1: ['Song X (Some DJ Remix)', 'Band - Topic', 'PT30S', label('Song X (Some DJ Remix)', 'Album')],
+    fanupload01: ['Band - Song X (Demo)', 'Some Fan', 'PT30S', 'my favourite'],
+  };
+  const cors = { 'Access-Control-Allow-Origin': '*' };
+  await page.route('https://lookup.test/track/*', (r) => {
+    calls.lookup++;
+    if (calls.down) return r.fulfill({ status: 502, headers: cors, body: '{}' });
+    const s = SONGS[r.request().url().split('/').pop()];
+    return r.fulfill({ status: s ? 200 : 404, headers: cors, contentType: 'application/json', body: JSON.stringify(s ? { ...s, artists: ['Band'], album: 'Album', country: 'CH' } : {}) });
+  });
+  await page.route('https://www.googleapis.com/youtube/v3/**', (r) => {
+    const u = new URL(r.request().url());
+    const json = (items) => r.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify({ items }) });
+    const item = (id) => ({ title: VIDEOS[id][0], channelTitle: VIDEOS[id][1], description: VIDEOS[id][3] });
+    if (u.pathname.endsWith('/search')) {
+      calls.search.push(u.searchParams.get('q'));
+      return json(Object.keys(VIDEOS).map((id) => ({ id: { videoId: id }, snippet: item(id) })));
+    }
+    return json(u.searchParams.get('id').split(',').map((id) => ({ id, snippet: item(id), contentDetails: { duration: VIDEOS[id][2] }, status: { embeddable: true } })));
+  });
+  return calls;
+}
+
+await test('TIDAL link alone: exactly that version plays, nothing to type, honest when there is none', async () => {
+  const opts = { ytKey: 'test-yt-key', tidalLookup: 'https://lookup.test' };
+  const a = await phone('A', 'iPhone 15', opts);
+  const b = await phone('B', 'Pixel 7', opts);
+  const calls = await installTidalWorld(a);
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  const paste = async (n) => {
+    if (!(await a.evaluate(() => document.getElementById('dlg-add').open))) {
+      await a.click('#btn-add');
+      await a.waitForFunction(() => document.activeElement?.id === 'add-input'); // the sheet focuses it once open
+    }
+    await a.fill('#add-input', `https://tidal.com/track/${n}/u`);
+    assert.ok(!(await a.isVisible('#tidal-title')), 'no name to type');
+    await a.click('#btn-add-submit');
+  };
+  const queue = () => b.evaluate(() => window.__jam.room.queue.map((x) => [x.ytMatch, x.title, x.artist, x.durationMs]));
+  for (const n of [1, 2, 3]) {
+    await paste(n);
+    await waitFor(async () => (await queue()).length === n, `song ${n} added`);
+    await a.waitForFunction(() => !document.getElementById('dlg-add').open);
+  }
+  assert.deepEqual(await queue(), [
+    ['studioaudio', 'Song X', 'Band', 30000],
+    ['liveaudio01', 'Song X (Live)', 'Band', 31000],
+    ['remixaudio1', 'Song X (Some DJ Remix)', 'Band', 30000],
+  ]);
+  assert.deepEqual(calls.search, ['AAA000000001', 'AAA000000002', 'AAA000000003'], 'one search per song, by recording code');
+  await waitFor(async () => (await ytState(a)) === 1 && (await ytState(b)) === 1, 'plays on both phones');
+  assert.equal(await b.evaluate(() => window.__yt.videoId), 'studioaudio');
+  // the same song again is free
+  await paste(1);
+  await waitFor(async () => (await queue()).length === 4, 'added again');
+  assert.equal(calls.search.length, 3);
+  assert.equal(calls.lookup, 3);
+  await a.waitForFunction(() => !document.getElementById('dlg-add').open);
+  // only a fan upload exists: refused, and the song is named
+  await paste(4);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('“Song X (Demo)” by Band isn’t on YouTube in exactly this version'), 'says there is no same version');
+  await paste(99);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('TIDAL doesn’t know this song'), 'unknown song explained');
+  calls.down = true;
+  await paste(4);
+  await waitFor(async () => (await a.textContent('#add-error')).includes('can’t reach TIDAL'), 'lookup failure explained');
+  assert.equal((await queue()).length, 4, 'nothing wrong was added');
+  assert.equal(await a.textContent('#btn-add-submit'), 'Add', 'button usable again');
+  noErrors(a, b);
+  await closeAll(a, b);
 });
 
 await test('TIDAL songs from an older Jam are matched when they play, or skipped if they have no name', async () => {

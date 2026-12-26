@@ -1,6 +1,7 @@
 // Looks up song details when a song is added. Every lookup is best-effort:
 // a song can always be added; missing details are filled in later by whoever plays it.
 import { CONFIG } from './config.js';
+import { normalize, pickSameRecording, labelQuery, plainQuery } from './match.js';
 import { spotifyLoggedIn } from './spotifyAuth.js';
 import { spotifyTrackMeta, spotifySearch } from './sources/spotify.js';
 
@@ -98,10 +99,16 @@ async function searchYouTubeVersion({ title, artist, durationMs }) {
   }
 }
 
-// TIDAL links don't reveal the song's name, so it is typed once. The name and the YouTube
-// version found for it are remembered on this phone (YouTube allows 30 days), which saves
-// typing and YouTube's limited daily searches when the song is added again.
-const TIDAL_KEY = 'jam.tidal';
+// --- TIDAL: from a link to the same recording on YouTube.
+//
+// A small lookup service (tidal-lookup/) asks TIDAL for the song's title, version, artists,
+// album, length and recording code (ISRC). match.js then only accepts a video that is
+// confirmed to be that recording. Without the service the name has to be typed, and the
+// best search result is used.
+//
+// What was found is remembered on this phone (YouTube allows 30 days), so adding a song
+// again costs none of YouTube's few daily searches.
+const TIDAL_KEY = 'jam.tidal2';
 const TIDAL_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 function tidalMemory() {
@@ -113,8 +120,8 @@ function tidalMemory() {
   }
 }
 
-export function knownTidal(ref) {
-  return tidalMemory()[ref] || null;
+function rememberTidal(ref, found) {
+  localStorage.setItem(TIDAL_KEY, JSON.stringify({ ...tidalMemory(), [ref]: { ...found, at: Date.now() } }));
 }
 
 export function forgetTidal(ref) {
@@ -123,19 +130,96 @@ export function forgetTidal(ref) {
   localStorage.setItem(TIDAL_KEY, JSON.stringify(all));
 }
 
+export function tidalNeedsName() {
+  return !CONFIG.tidalLookupUrl;
+}
+
+export function knownTidal(ref) {
+  const known = tidalMemory()[ref];
+  // A match for a typed name may be another version: once the lookup exists, look again.
+  return known && (known.exact || tidalNeedsName()) ? known : null;
+}
+
+const tidalItem = (ref, { title, artist, match }) => ({
+  source: 'tidal', ref, title, artist, ytMatch: match.id, durationMs: match.durationMs, thumb: ytThumb(match.id),
+});
+
 // ytMatch is a video id, 'none' (nothing found) or missing (no name, or the search failed).
-async function tidalMeta(ref, typed) {
+async function tidalByName(ref, typed) {
   const known = knownTidal(ref);
   const title = (typed || known?.title || '').slice(0, 200);
-  const base = { source: 'tidal', ref, title };
-  let match = known && known.title === title ? known.match : null;
-  if (!match) {
-    match = await searchYouTubeVersion({ title });
-    if (!match) return base;
-    if (match === 'none') return { ...base, ytMatch: 'none' };
-    localStorage.setItem(TIDAL_KEY, JSON.stringify({ ...tidalMemory(), [ref]: { title, match, at: Date.now() } }));
+  if (known && known.title === title) return tidalItem(ref, known);
+  const match = await searchYouTubeVersion({ title });
+  if (!match) return { source: 'tidal', ref, title };
+  if (match === 'none') return { source: 'tidal', ref, title, ytMatch: 'none' };
+  rememberTidal(ref, { title, match });
+  return tidalItem(ref, { title, match });
+}
+
+async function askTidal(ref) {
+  const r = await fetch(`${CONFIG.tidalLookupUrl.replace(/\/$/, '')}/track/${encodeURIComponent(ref)}`, { signal: AbortSignal.timeout(12000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`TIDAL lookup failed (${r.status})`);
+  return r.json();
+}
+
+async function videoDetails(ids) {
+  if (!ids.length) return [];
+  const r = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'snippet,contentDetails,status', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
+  if (!r.ok) throw new Error(`YouTube details failed (${r.status})`);
+  return ((await r.json()).items || []).map((v) => ({
+    id: v.id,
+    title: v.snippet.title,
+    channel: v.snippet.channelTitle,
+    description: v.snippet.description,
+    durationMs: parseIsoDuration(v.contentDetails.duration),
+    restriction: v.contentDetails.regionRestriction,
+    embeddable: v.status?.embeddable,
+  }));
+}
+
+// Labels deliver recordings to YouTube with a fixed description. YouTube finds them by
+// recording code, or by that description, so the first search is usually enough.
+async function findSameRecording(song) {
+  const queries = [
+    song.isrc && { q: song.isrc, byCode: true },
+    { q: labelQuery(song), byCode: false },
+    { q: plainQuery(song), byCode: false },
+  ].filter(Boolean);
+  for (const { q, byCode } of queries) {
+    const items = await youtubeSearch({ videoEmbeddable: 'true', maxResults: '10', q });
+    const best = pickSameRecording(song, await videoDetails(items.map((it) => it.id.videoId)), byCode);
+    if (best) return best;
   }
-  return { ...base, ytMatch: match.id, durationMs: match.durationMs, thumb: ytThumb(match.id) };
+  return null;
+}
+
+// `problem` says why the song can't be added: 'unknown' (TIDAL has no such song),
+// 'lookup' (TIDAL can't be asked right now), or 'search' (YouTube can't be searched right now).
+async function tidalExact(ref) {
+  const known = knownTidal(ref);
+  if (known) return tidalItem(ref, known);
+  const base = { source: 'tidal', ref };
+  let song;
+  try { song = await askTidal(ref); } catch { return { ...base, problem: 'lookup' }; }
+  if (!song) return { ...base, problem: 'unknown' };
+  const v = song.version && !normalize(song.title).includes(normalize(song.version)) ? ` (${song.version})` : '';
+  const title = `${song.title}${v}`.slice(0, 200);
+  const artist = song.artists.join(', ').slice(0, 200);
+  let best;
+  try { best = await findSameRecording(song); } catch { return { ...base, title, artist, problem: 'search' }; }
+  if (!best) return { ...base, title, artist, ytMatch: 'none' };
+  const found = { title, artist, exact: true, match: { id: best.id, durationMs: best.durationMs } };
+  rememberTidal(ref, found);
+  return tidalItem(ref, found);
+}
+
+// The YouTube version for a song that is already in the queue without one.
+// Returns a video id, 'none', or null if it can't be looked up right now.
+export async function matchFor(item) {
+  if (item.source !== 'tidal' || tidalNeedsName()) return item.title ? findYouTubeMatch(item) : 'none';
+  const m = await tidalExact(item.ref);
+  return m.problem === 'unknown' ? 'none' : m.ytMatch || null;
 }
 
 async function spotifyMeta(id) {
@@ -157,7 +241,7 @@ export async function lookup({ source, ref }, extra = {}) {
   let meta;
   if (source === 'youtube') meta = await youtubeMeta(ref);
   else if (source === 'spotify') meta = await spotifyMeta(ref);
-  else if (source === 'tidal') meta = await tidalMeta(ref, extra.title);
+  else if (source === 'tidal') meta = await (tidalNeedsName() ? tidalByName(ref, extra.title) : tidalExact(ref));
   else meta = { source, ref };
   if (source === 'spotify' && !meta.title && extra.title) meta.title = extra.title.slice(0, 200);
   if (source === 'spotify' && CONFIG.youtubeApiKey && meta.title) {
