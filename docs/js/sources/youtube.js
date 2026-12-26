@@ -31,7 +31,7 @@ const SETTLE_MS = 400;        // the first moments after a start are noisy
 const MEASURE_MS = 900;       // how long a start is measured, reading the position often
 const MEASURE_EVERY_MS = 60;
 const MEASURE_WINDOW_MS = 300;
-const LAST_MOMENT_MS = 150;   // the next song is loaded at the latest when this much of the current one is left
+const LAST_MOMENT_MS = 150;   // the next song is loaded at the latest when this much of the current one is left (see lastMoment)
 const SAME_TIMELINE_MS = 250;
 const ERROR_CHECK_MS = 1500;
 const LOAD_TIMEOUT_MS = 20000; // the player never reported back: start over
@@ -318,7 +318,8 @@ export class YouTubeSource {
       if (Date.now() >= (this.retryAt || 0)) this.load(item.ref);
       return;
     }
-    if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref) {
+    // A repeat of a looping song (a new round) starts like any new song.
+    if (!this.item || this.item.id !== item.id || this.item.ref !== item.ref || this.item.round !== item.round) {
       const wasPlaying = !!this.item && (this.isAudible() || this.rolling);
       this.item = item;
       this.resetItem();
@@ -337,7 +338,7 @@ export class YouTubeSource {
       if (!playing) { this.pendingLoad = false; this.cue(item.ref, Math.max(0, expectedMs)); return; }
       // The previous song keeps going until the shared start. But if it has run out, or is about
       // to, the next one starts now and is lined up later: a locked phone must not go silent.
-      const wait = Math.min(-this.lead - expectedMs, this.rolling ? this.soundLeft() - LAST_MOMENT_MS : Infinity);
+      const wait = Math.min(-this.lead - expectedMs, this.rolling ? this.soundLeft() - this.lastMoment() : Infinity);
       if (wait > this.slack && !this.loadNow) return;
       this.early = expectedMs < -this.lead - 1;
       this.pendingLoad = false;
@@ -474,6 +475,12 @@ export class YouTubeSource {
     this.samples = [];
   }
 
+  // On a phone that starts quickly, this has to be less than its start delay. Otherwise every song
+  // would begin a little earlier than the one before, and this phone would run ahead of the others.
+  lastMoment() {
+    return Math.min(LAST_MOMENT_MS, this.lead / 2);
+  }
+
   // How long this phone still has sound from the video that is in the player now.
   soundLeft() {
     if (!this.ready || this.player.getPlayerState() === window.YT.PlayerState.ENDED) return 0;
@@ -491,7 +498,7 @@ export class YouTubeSource {
 
   // How long until the next song has to be loaded, `endMs` before the shared end of this one.
   handOverIn(endMs) {
-    return Math.max(0, Math.min(endMs - this.lead, this.soundLeft() - LAST_MOMENT_MS));
+    return Math.max(0, Math.min(endMs - this.lead, this.soundLeft() - this.lastMoment()));
   }
 
   // How soon the engine should look again, if sooner than its usual twice a second: exactly
@@ -499,7 +506,7 @@ export class YouTubeSource {
   wakeIn(expectedMs, playing) {
     if (!this.ready || !this.item || !playing) return null;
     const untilStart = -this.lead - expectedMs;
-    if (untilStart > 0) return Math.max(0, Math.min(untilStart, this.pendingLoad && this.rolling ? this.soundLeft() - LAST_MOMENT_MS : Infinity)) + 1;
+    if (untilStart > 0) return Math.max(0, Math.min(untilStart, this.pendingLoad && this.rolling ? this.soundLeft() - this.lastMoment() : Infinity)) + 1;
     return this.measureLead && this.phase === 'playing' ? MEASURE_EVERY_MS : null;
   }
 

@@ -19,7 +19,7 @@ export class FakeSource {
 
   sync(item, expectedMs, playing) {
     const dur = Number(item.ref.split(':')[1] || 60000);
-    if (!this.item || this.item.id !== item.id) {
+    if (!this.item || this.item.id !== item.id || this.item.round !== item.round) {
       this.item = item; this.endedSent = false; this.set(0, false);
       if (!item.durationMs) this.cb.onMeta(item.id, { title: `Fake ${item.ref}`, durationMs: dur });
     }

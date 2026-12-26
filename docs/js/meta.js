@@ -7,6 +7,14 @@ import { spotifyTrackMeta, spotifySearch } from './sources/spotify.js';
 
 const YT_API = 'https://www.googleapis.com/youtube/v3';
 
+// Anything but a search: these have a separate daily limit of 10,000.
+export async function youtubeList(what, params) {
+  const r = await fetch(`${YT_API}/${what}?${new URLSearchParams({ maxResults: '50', ...params, key: CONFIG.youtubeApiKey })}`);
+  if (r.status === 404) return { items: [] };
+  if (!r.ok) throw new Error(`YouTube ${what} failed (${r.status})`);
+  return r.json();
+}
+
 // YouTube allows about 100 searches a day for all of Jam together. Once they are used up,
 // songs can still be added by link, so the app has to say so instead of finding nothing.
 let searchesUsedUp = false;
@@ -14,7 +22,7 @@ export function youtubeSearchesUsedUp() {
   return searchesUsedUp;
 }
 
-async function youtubeSearch(params) {
+export async function youtubeSearch(params) {
   const r = await fetch(`${YT_API}/search?${new URLSearchParams({ part: 'snippet', type: 'video', maxResults: '8', ...params, key: CONFIG.youtubeApiKey })}`);
   if (!r.ok) {
     const body = await r.text().catch(() => '');
@@ -163,9 +171,9 @@ async function askTidal(ref) {
   return r.json();
 }
 
-async function videoDetails(ids) {
+export async function videoDetails(ids) {
   if (!ids.length) return [];
-  const r = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'snippet,contentDetails,status', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
+  const r = await fetch(`${YT_API}/videos?${new URLSearchParams({ part: 'snippet,contentDetails,status,statistics', id: ids.join(','), key: CONFIG.youtubeApiKey })}`);
   if (!r.ok) throw new Error(`YouTube details failed (${r.status})`);
   return ((await r.json()).items || []).map((v) => ({
     id: v.id,
@@ -175,6 +183,7 @@ async function videoDetails(ids) {
     durationMs: parseIsoDuration(v.contentDetails.duration),
     restriction: v.contentDetails.regionRestriction,
     embeddable: v.status?.embeddable,
+    views: Number(v.statistics?.viewCount || 0),
   }));
 }
 

@@ -5,8 +5,10 @@ import {
   initBackend, backendConfigured, createRoom, roomExists, Room, serverNow, myUid, onConnectionChange, CODE_RE,
 } from './backend.js';
 import { parseLink, tidalUrl } from './links.js';
-import { expectedPosition } from './timeline.js';
+import { expectedPosition, loopOf, nextLoop } from './timeline.js';
 import { Engine } from './engine.js';
+import { Autoplay } from './autoplay.js';
+import { findRecommended } from './similar.js';
 import {
   lookup, search, searchAvailable, findYouTubeMatch, matchFor, knownTidal, tidalNeedsName, forgetTidal, youtubeSearchesUsedUp, searchesBackAt,
 } from './meta.js';
@@ -26,6 +28,7 @@ const LS = { name: 'jam.name', room: 'jam.room', share: 'jam.pendingShare' };
 
 let room = null;
 let engine = null;
+let autoplay = null;
 let wakeLock = null;
 let seeking = false;
 let toastTimer = 0;
@@ -261,17 +264,26 @@ async function enterRoom(code, name) {
     canMatch: !!CONFIG.youtubeApiKey,
     searchesUsedUp: youtubeSearchesUsedUp,
   });
+  autoplay = new Autoplay(room, {
+    findSongs: (basis) => (TEST && window.__findSongs ? window.__findSongs(basis) : findRecommended(basis)),
+    serverNow,
+    myUid,
+    onState: renderAfter,
+  });
   room.subscribe((data, key) => {
+    if (key === 'settings') { renderAfter(); autoplay.check(); return; }
     if (key === 'queue') fillMissingMeta();
     if (key !== 'members') renderQueue(); // also marks which song is playing
     if (key === 'members') renderMembers();
     renderNow();
     engine.tick();
+    autoplay.check();
   });
+  quietly(room.ensureSettings());
   room.unsubs.push(onConnectionChange((c) => { $('offline').hidden = c; }));
   keepAwake();
   renderSpotifyButton();
-  window.__jam = { room, engine, serverNow }; // for automated tests
+  window.__jam = { room, engine, autoplay, serverNow }; // for automated tests
 
   const pendingShare = localStorage.getItem(LS.share);
   if (pendingShare) {
@@ -285,6 +297,8 @@ async function leaveRoom() {
   if (!room) return;
   engine?.destroy();
   engine = null;
+  autoplay?.destroy();
+  autoplay = null;
   const left = room;
   room = null;
   quietly(left.leave()); // without internet this can take forever, so don't wait for it
@@ -354,19 +368,38 @@ function renderNow() {
 
   if (!it) {
     $('now-title').textContent = pb?.ended ? 'The queue has ended' : 'Nothing playing';
-    $('now-sub').textContent = pb?.ended ? 'Add a song to keep the Jam going' : 'Add a song and invite your friends';
+    $('now-sub').textContent = pb?.ended ? (autoplay?.state === 'looking' ? 'Looking for a song that fits…' : 'Add a song to keep the Jam going') : 'Add a song and invite your friends';
     $('art').hidden = true;
     $('art-empty').hidden = false;
     $('seek').disabled = true;
     return;
   }
   $('now-title').textContent = itemTitle(it);
-  $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  $('now-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.rec && 'recommended', it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
   const isVideo = it.source === 'youtube' || it.source === 'tidal'; // TIDAL plays as its YouTube version
   $('art').hidden = isVideo || !it.thumb;
   $('art-empty').hidden = isVideo || !!it.thumb;
   if (!isVideo && it.thumb && $('art').getAttribute('src') !== it.thumb) $('art').src = it.thumb;
   $('seek').disabled = !it.durationMs;
+}
+
+// The switch for what comes after the queue. It is hidden while the database still has the old
+// rules and can't store it; the Jam then ends with its queue, as before.
+function renderAfter() {
+  const set = room?.data.settings;
+  $('after').hidden = !set;
+  if (!set) return;
+  const state = autoplay?.state || '';
+  $('btn-after').setAttribute('aria-checked', String(!!set.autoplay));
+  $('btn-keep').hidden = !(set.autoplay && state === 'rest');
+  $('after-text').textContent = !set.autoplay ? 'Off: the music stops after the last song' : {
+    looking: 'Looking for songs that fit your Jam…',
+    searches: `No more songs can be looked up today (everyone using Jam shares the limit). It goes on around ${searchesBackAt()}. Until then, add songs with a YouTube link.`,
+    nothing: 'No fitting song found. Add another song, and Jam tries again.',
+    offline: 'Songs can’t be looked up right now. Jam keeps trying.',
+    rest: 'Is anyone still listening?',
+  }[state] || 'On: Jam goes on with songs that fit yours';
+  if (room.data.playback?.ended) renderNow();
 }
 
 // Runs continuously: progress bar and countdown.
@@ -418,6 +451,13 @@ function renderQueue() {
     const s = document.createElement('div');
     s.className = 'qsub';
     s.textContent = it.unplayable ? `Can't play: ${it.unplayable}` : [it.artist, it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+    if (it.rec && !it.unplayable) {
+      const r = document.createElement('span');
+      r.className = 'rec';
+      r.textContent = 'Recommended';
+      s.prepend(r, it.artist ? ' · ' : '');
+    }
+    s.prepend(badgeEl(it.source));
     text.append(t, s);
     const handle = document.createElement('button');
     handle.type = 'button';
@@ -427,10 +467,44 @@ function renderQueue() {
     handle.addEventListener('pointerdown', (e) => startDrag(e, li, handle));
     handle.addEventListener('click', (e) => e.stopPropagation());
     handle.addEventListener('contextmenu', (e) => e.preventDefault());
-    li.append(text, badgeEl(it.source), handle);
+    li.append(text);
+    if (!it.unplayable) li.append(loopEl(it));
+    li.append(handle);
     li.addEventListener('click', () => openItemMenu(it.id));
     return li;
   }));
+}
+
+const LOOP_ARROWS = 'M7 8h11v3l4-4-4-4v3H5v6h2zM17 16H6v-3l-4 4 4 4v-3h13v-6h-2z';
+const LOOP_INSIDE = {
+  once: '<path d="M10.7 10.7l1.7-1.1v5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  forever: '<path d="M12 12c-.9-1.3-1.6-1.8-2.4-1.8a1.8 1.8 0 000 3.6c.8 0 1.5-.5 2.4-1.8s1.6-1.8 2.4-1.8a1.8 1.8 0 010 3.6c-.8 0-1.5-.5-2.4-1.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+};
+const LOOP_LABEL = { once: 'Loop: once more', forever: 'Loop: forever' };
+const LOOP_TOAST = { once: 'Plays one more time', forever: 'Repeats until you turn it off or skip it' };
+
+// The loop button of a song: off → once more (1) → forever (∞) → off, the same for everyone.
+function loopEl(it) {
+  const loop = loopOf(room.data.playback, it.id);
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = loop ? 'loop on' : 'loop';
+  b.dataset.loop = loop || 'off';
+  b.setAttribute('aria-label', LOOP_LABEL[loop] || 'Loop: off');
+  b.innerHTML = `<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="${LOOP_ARROWS}" fill="currentColor"/>${LOOP_INSIDE[loop] || ''}</svg>`;
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = nextLoop(loop);
+    room.setLoop(it.id, next).then(() => toast(LOOP_TOAST[next] || 'Loop off'), (err) => {
+      console.warn(err);
+      // The database still has the rules from before there were loops.
+      const oldRules = /permission[_ ]denied/i.test(`${err?.code} ${err?.message}`);
+      toast(oldRules
+        ? 'Looping isn’t switched on yet. Whoever set up Jam still has to publish its new database rules.'
+        : 'That didn’t work. Check your internet and try again.', 5000);
+    });
+  });
+  return b;
 }
 
 // Drag a song by its handle (≡). The song follows the finger, the others make room, and on
@@ -809,7 +883,7 @@ function openItemMenu(id) {
   if (!it) return;
   menuItemId = id;
   $('item-title').textContent = itemTitle(it);
-  $('item-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
+  $('item-sub').textContent = [it.artist, SOURCE_NAME[it.source], it.rec && 'recommended', it.addedByName && `added by ${it.addedByName}`].filter(Boolean).join(' · ');
   const url = openUrl(it);
   $('item-open').hidden = !url;
   if (url) { $('item-open').href = url; $('item-open').textContent = `Open in ${SOURCE_NAME[it.source]}`; }
@@ -857,6 +931,11 @@ function wireStaticUi() {
   });
   $('btn-next').addEventListener('click', () => act(room.next()));
   $('btn-prev').addEventListener('click', () => act(room.prev()));
+  $('btn-after').addEventListener('click', () => {
+    const on = !room.data.settings?.autoplay;
+    act(room.setAutoplay(on).then(() => { if (on) autoplay?.wanted(); }));
+  });
+  $('btn-keep').addEventListener('click', () => act(room.keepRecommending().then(() => autoplay?.wanted())));
   const seek = $('seek');
   let seekItem = null;
   seek.addEventListener('input', () => {

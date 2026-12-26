@@ -7,6 +7,7 @@ import {
 import { CONFIG } from './config.js';
 import * as T from './timeline.js';
 import { safeThumb } from './thumbs.js';
+import { indexForAdded, keyAfter, upcoming } from './recommend.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
@@ -152,7 +153,7 @@ export class Room {
   constructor(code) {
     this.code = code;
     this.base = `rooms/${code}`;
-    this.data = { queue: {}, members: {}, playback: null };
+    this.data = { queue: {}, members: {}, playback: null, settings: null };
     this.queue = [];
     this.unsubs = [];
     this.lastOrder = new Map(); // where each song was, also after it was removed
@@ -203,7 +204,7 @@ export class Room {
 
   subscribe(cb) {
     const waiting = new Set(['queue', 'playback']);
-    const handlers = ['queue', 'members', 'playback'].map((key) =>
+    const handlers = ['queue', 'members', 'playback', 'settings'].map((key) =>
       onValue(this.r(key), (s) => {
         this.data[key] = s.val();
         if (key === 'queue') {
@@ -235,7 +236,7 @@ export class Room {
   // Runs a timeline transition atomically, so two phones pressing at once stay consistent.
   async transition(fn) {
     const res = await runTransaction(this.r('playback'), (pb) => {
-      const out = fn(pb, serverNow());
+      const out = T.carryLoops(pb, fn(pb, serverNow()));
       return out === null ? undefined : out;
     });
     return res.committed;
@@ -246,7 +247,8 @@ export class Room {
     const pbNow = this.data.playback;
     const order = playNext && pbNow?.itemId
       ? T.orderAfterCurrent(this.queue, pbNow.itemId)
-      : T.orderAtEnd(this.queue);
+      // What people add plays before the recommended songs waiting at the end.
+      : T.orderAt(this.queue, indexForAdded(this.queue, pbNow?.itemId)) ?? T.orderAtEnd(this.queue);
     const newRef = push(this.r('queue'));
     const clean = Object.fromEntries(Object.entries({
       ...withinLimits(item), order, addedBy: uid, addedByName: this.name, addedAt: serverNow(),
@@ -257,6 +259,56 @@ export class Room {
     await this.transition((pb, now) =>
       (!pb || !pb.itemId || pb.ended ? T.startItem(newRef.key, now, pb?.rev || 0, uid) : null));
     return newRef.key;
+  }
+
+  // --- after the queue: recommended songs, or silence. One setting for the whole Jam.
+
+  // A Jam without the setting gets it from the first phone that opens it. Returns false if the
+  // database refuses it, because it still has the rules from before recommendations existed.
+  async ensureSettings() {
+    await this.loaded;
+    try {
+      await runTransaction(this.r('settings'), (cur) => (cur ? undefined : { autoplay: true, since: serverNow() }), { applyLocally: false });
+      return true;
+    } catch (e) {
+      if (/permission[_ ]denied/i.test(`${e?.code} ${e?.message}`)) return false;
+      throw e;
+    }
+  }
+
+  // Switched off, recommended songs that haven't played yet leave the queue in the same moment.
+  async setAutoplay(autoplay) {
+    const waiting = autoplay ? [] : upcoming(this.queue, this.data.playback?.itemId).filter((q) => q.rec);
+    await update(this.r(), {
+      settings: { autoplay, since: serverNow() },
+      ...Object.fromEntries(waiting.map((q) => [`queue/${q.id}`, null])),
+    });
+  }
+
+  // Someone is still listening: count the recommended songs from here again.
+  keepRecommending() {
+    return this.setAutoplay(true);
+  }
+
+  // Adds a recommended song after `lastId`. Every phone uses the same key for that place, so
+  // when several try at the same moment the database takes only one. Returns whether it was this one.
+  async addRecommended(song, lastId) {
+    const last = this.queue[this.queue.length - 1];
+    if (!last || last.id !== lastId || !this.data.settings?.autoplay) return false;
+    const key = keyAfter(lastId);
+    const item = Object.fromEntries(Object.entries({
+      ...withinLimits(song), order: last.order + 1, rec: true, addedAt: serverNow(),
+    }).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+    const res = await runTransaction(this.r(`queue/${key}`), (cur) => (cur ? undefined : item), { applyLocally: false });
+    if (!res.committed) return false;
+    this.touch();
+    if (!this.data.settings?.autoplay) await remove(this.r(`queue/${key}`)); // switched off in the same moment
+    return true;
+  }
+
+  // The queue ended before the recommended song was there: play it now, once.
+  startAfterEnd(id) {
+    return this.transition((pb, now) => (pb?.ended ? T.startItem(id, now, pb.rev || 0, uid) : null));
   }
 
   async moveNext(id) {
@@ -285,6 +337,7 @@ export class Room {
   async removeItem(id) {
     if (this.data.playback?.itemId === id) await this.advanceFrom(id);
     await remove(this.r(`queue/${id}`));
+    if (T.loopOf(this.data.playback, id)) await this.setLoop(id, null);
   }
 
   playItem(id) {
@@ -326,6 +379,16 @@ export class Room {
       }
       return step(pb, queue, itemId, now, uid, lengthMs);
     });
+  }
+
+  // The song plays to its end (in the playback with this `rev`): it repeats if it loops.
+  songEnded(itemId, rev, lengthMs = 0) {
+    if (!this.itemById(itemId)) return this.advanceFrom(itemId, lengthMs); // someone just removed it
+    return this.transition((pb, now) => T.songEnded(pb, this.queue, itemId, rev, now, uid, lengthMs));
+  }
+
+  setLoop(itemId, loop) {
+    return this.transition((pb) => T.setLoop(pb, itemId, loop));
   }
 
   async markUnplayable(itemId, reason) {

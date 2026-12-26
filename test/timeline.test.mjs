@@ -74,6 +74,47 @@ console.log('timeline: all passed');
   console.log('timeline catch-up: passed');
 }
 {
+  // looping: button order, using up a "once", and only one repeat per end of the song
+  assert.deepEqual([null, 'once', 'forever'].map(T.nextLoop), ['once', 'forever', null]);
+  const q4 = T.sortedQueue({ a: { order: 1, durationMs: 10000 }, b: { order: 2, durationMs: 10000 }, x: { order: 3 } });
+  const step = (pb, out) => T.carryLoops(pb, out);
+  const start = T.startItem('a', 0, 4); // plays from 1500 to 11500
+  assert.equal(T.setLoop(null, 'a', 'once'), null);
+  assert.equal(T.setLoop(start, 'a', null), null, 'already off');
+  const once = step(start, T.setLoop(start, 'a', 'once'));
+  assert.deepEqual([once.loops, once.rev, once.at], [{ a: 'once' }, start.rev, start.at], 'playback goes on undisturbed');
+  const again = step(once, T.songEnded(once, q4, 'a', once.rev, 11600, 'me'));
+  assert.deepEqual([again.itemId, again.at, again.positionMs, again.round, again.loops], ['a', 11600 + T.START_LEAD_MS, 0, 1, undefined]);
+  assert.equal(T.songEnded(again, q4, 'a', once.rev, 11650, 'other'), null, 'a second phone reporting the same end changes nothing');
+  assert.equal(T.justStartedBySomeoneElse(again, 11700, 'other'), false, 'Next works during the countdown of a repeat');
+  assert.equal(step(again, T.songEnded(again, q4, 'a', again.rev, 23200, 'me')).itemId, 'b', 'then the queue goes on');
+
+  const ever = step(start, T.setLoop(start, 'a', 'forever'));
+  assert.ok(T.loopsForever(ever) && !T.loopsForever(once) && !T.loopsForever(null));
+  let p = ever;
+  for (let i = 1; i <= 5; i++) {
+    p = step(p, T.songEnded(p, q4, 'a', p.rev, p.at + 10100, 'me'));
+    assert.deepEqual([p.itemId, p.round, p.loops], ['a', i, { a: 'forever' }]);
+  }
+  // everyone was away: the song kept repeating every 10 s since it ended at 11500
+  const away = step(ever, T.songEnded(ever, q4, 'a', ever.rev, 11500 + 34000, 'me'));
+  assert.deepEqual([T.expectedPosition(away, 11500 + 34000), away.round], [4000, 4]);
+  // pausing and seeking keep the round and the loops, leaving the song ends its loop but no other
+  const both = step(p, T.setLoop(p, 'b', 'once'));
+  assert.deepEqual(step(both, T.pause(both, 99999)).loops, { a: 'forever', b: 'once' });
+  assert.equal(step(both, T.seek(both, 5, 99999)).round, 5);
+  const next = step(both, T.advance(both, q4, 'a', 99999));
+  assert.deepEqual([next.itemId, next.loops, next.round], ['b', { b: 'once' }, undefined], 'Next leaves a looping song');
+  // the last song: the queue ends only when it doesn't loop
+  const last = step(null, { ...T.startItem('x', 0), loops: { x: 'forever' } });
+  assert.equal(T.songEnded(last, q4, 'x', last.rev, 50000).itemId, 'x');
+  const end = step(last, T.advance(last, q4, 'x', 50000));
+  assert.deepEqual([end.ended, end.loops], [true, undefined]);
+  // a looping song that turned out unplayable, or was removed, is left
+  assert.equal(T.songEnded(ever, [{ id: 'a', unplayable: 'x' }, { id: 'b' }], 'a', ever.rev, 11600).itemId, 'b');
+  console.log('timeline loop: passed');
+}
+{
   // a song that plays to its end: the next one begins exactly then, whoever notices it and when
   const q4 = T.sortedQueue({ a: { order: 1, durationMs: 11000 }, b: { order: 2 }, c: { order: 3 } });
   const pb4 = T.startItem('a', 0); // at 1500
@@ -86,4 +127,13 @@ console.log('timeline: all passed');
   assert.equal(T.advance(pb4, T.sortedQueue({ a: { order: 1 } }), 'a', 11900, 'me', 10400).ended, true);
   assert.equal(T.skipUnplayable(pb4, q4, 'a', 2000, 'me').at, 2000 + T.SKIP_LEAD_MS);
   console.log('timeline gapless: passed');
+  // a repeat begins exactly then, too, and phones that notice it at different times agree
+  const lp = { ...pb4, loops: { a: 'once' } };
+  for (const now of [11200, 11900, 12400]) {
+    const r = T.songEnded(lp, q4, 'a', lp.rev, now, 'me', 10400);
+    assert.deepEqual([r.itemId, r.at, r.round, r.loops], ['a', 11900, 1, {}]);
+  }
+  assert.equal(T.songEnded(pb4, q4, 'a', pb4.rev, 11200, 'me', 10400).at, 11900, 'no loop: the next song');
+  const slept = T.songEnded({ ...pb4, loops: { a: 'forever' } }, q4, 'a', pb4.rev, 11900 + 25000, 'me', 10400);
+  assert.deepEqual([slept.at, slept.round], [11900 + 20800, 3], 'woke up two rounds later');
 }

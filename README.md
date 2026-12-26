@@ -27,6 +27,25 @@ otherwise strangers see a Connect Spotify button that fails for them.
 YouTube allows about 100 searches a day for the whole app. A search by name uses one, and so does adding
 a Spotify link. A TIDAL link uses one to three. Pasted YouTube links don't. When they run out, the app says so and when they come back.
 
+## After the queue
+
+A switch above the queue, the same for everyone in the Jam, decides what happens after the last song: Jam goes on with
+recommended songs (the default), or the music stops.
+
+- **Which songs:** the last six songs people added each bring a list of similar songs, and the lists are combined, so a
+  song that fits several of them wins (`docs/js/recommend.js`). The lists come from
+  [ListenBrainz](https://listenbrainz.org) (MetaBrainz Foundation, no key or account): songs the same people listened to
+  together. Live, cover and remix versions are left out, songs that were played or removed don't come back, and an artist
+  returns only after a few others. Spotify closed its recommendations to new apps, and Last.fm and TIDAL need a key.
+- **How they play:** as the official video on the artist's own YouTube channel, found through the channel's video list
+  (`docs/js/official.js`). That doesn't use the 100 daily searches; a lookup of about six songs takes 50 to 120 of the
+  10,000 other daily requests. A search is the last resort.
+- **Exactly one:** one phone looks songs up, others step in if it doesn't answer, and every phone uses the same database
+  key for the song after a given one, so a second try is refused (`docs/js/autoplay.js`, `Room.addRecommended`). Two
+  songs are kept ready. After 40 recommended songs in a row Jam asks whether anyone is still listening.
+- The similar-songs service is ListenBrainz's experimental "Labs" server, so it may change. Jam then says that songs
+  can't be looked up, and everything else goes on.
+
 ## How it works
 
 - `docs/` is the whole app (static files, served by GitHub Pages).
@@ -36,6 +55,10 @@ a Spotify link. A TIDAL link uses one to three. Pasted YouTube links don't. When
   from Firebase's server clock. It lines itself up at the start of each song, and after that only
   if it is 30 s or more off. The playback speed is never changed. Changes are made in
   transactions, so two people pressing Next at once skip one song.
+- Looping: `playback` also holds `loops` (`{itemId: "once" | "forever"}`) and `round`, how often the
+  current song has repeated. The phone that notices the end of a song restarts it and uses up a
+  "once" in one transaction, checked against `rev`, so several phones reporting the same end repeat
+  it once. A repeat begins exactly when the round before it ends. Next always leaves the song and ends its loop.
 - A song that follows by itself begins exactly when the previous one ends. Every phone knows that
   moment in advance and loads the next song just before it, while the old one still plays: a locked
   iPhone puts the page to sleep as soon as there is no sound. Nothing waits for the network. The
