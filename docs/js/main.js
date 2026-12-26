@@ -34,16 +34,35 @@ let filledMeta = new Set();
 // ---------------------------------------------------------------- helpers
 
 function show(view) {
-  for (const v of ['home', 'name', 'room']) $(`view-${v}`).hidden = v !== view;
+  for (const v of ['loading', 'home', 'name', 'room']) $(`view-${v}`).hidden = v !== view;
 }
 
 function toast(text, ms = 2600) {
   const t = $('toast');
   t.textContent = text;
   t.hidden = false;
+  // As a popover it is drawn above an open sheet, which would otherwise cover it.
+  if (t.showPopover) {
+    if (t.matches(':popover-open')) t.hidePopover();
+    t.showPopover();
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+  toastTimer = setTimeout(() => {
+    if (t.hidePopover && t.matches(':popover-open')) t.hidePopover();
+    t.hidden = true;
+  }, ms);
 }
+
+// For taps that change the shared Jam: a refused change is said, not swallowed.
+function act(promise) {
+  Promise.resolve(promise).catch((e) => {
+    console.warn(e);
+    toast('That didn’t work. Check your internet and try again.', 4000);
+  });
+}
+
+// For things Jam does by itself: the next song or the next try sorts it out.
+const quietly = (promise) => Promise.resolve(promise).catch((e) => console.warn(e));
 
 function fmt(ms) {
   if (!Number.isFinite(ms) || ms < 0) ms = 0;
@@ -167,6 +186,7 @@ async function onNameSubmit(e) {
   $('btn-name').disabled = true;
   const label = $('btn-name').textContent;
   $('btn-name').textContent = 'Connecting…';
+  $('btn-name-back').disabled = true;
   try {
     await orGiveUp(initBackend());
     let code = pendingCode;
@@ -179,6 +199,7 @@ async function onNameSubmit(e) {
   } finally {
     $('btn-name').disabled = false;
     $('btn-name').textContent = label;
+    $('btn-name-back').disabled = false;
   }
 }
 
@@ -200,7 +221,8 @@ async function enterRoom(code, name) {
     toast(`There is no Jam with the code ${code}. Check the code, or ask for a new link.`, 5000);
     return;
   }
-  room = new Room(code);
+  const joined = new Room(code);
+  room = joined;
   await room.join(name, { spotify: spotifyLoggedIn() });
   localStorage.setItem(LS.room, JSON.stringify({ code }));
   setUrlRoom(code);
@@ -212,23 +234,25 @@ async function enterRoom(code, name) {
       mount: $('yt-mount'),
       onEnded: (id) => engine?.ended(id),
       // For a Spotify or TIDAL song playing as its YouTube version, only the length is useful.
-      onMeta: (id, m) => room.fillMeta(id, room.itemById(id)?.source === 'youtube' ? m : { durationMs: m.durationMs }),
+      onMeta: (id, m) => quietly(joined.fillMeta(id, joined.itemById(id)?.source === 'youtube' ? m : { durationMs: m.durationMs })),
       onUnplayable: (id, reason) => {
-        const it = room.itemById(id);
-        if (it?.source === 'spotify') { room.setMatch(id, 'none'); return; }
+        const it = joined.itemById(id);
+        // With Spotify set up, phones with Premium can still play it. Otherwise nobody can.
+        if (it?.source === 'spotify' && spotifyConfigured()) { quietly(joined.setMatch(id, 'none')); return; }
         if (it?.source === 'tidal') forgetTidal(it.ref);
         toast(`Skipped: ${reason}`, 4000);
-        room.markUnplayable(id, reason);
+        quietly(joined.markUnplayable(id, reason));
       },
+      onReady: () => engine?.tick(),
       onStatus: (s) => engine?.sourceStatus('youtube', s),
     }),
     spotify: new SpotifySource({
       onStatus: (s) => engine?.sourceStatus('spotify', s),
-      onMeta: (id, m) => room.fillMeta(id, m),
+      onMeta: (id, m) => quietly(joined.fillMeta(id, m)),
     }),
   };
   if (TEST) {
-    sources.fake = new FakeSource({ onEnded: (id) => engine?.ended(id), onMeta: (id, m) => room.fillMeta(id, m) });
+    sources.fake = new FakeSource({ onEnded: (id) => engine?.ended(id), onMeta: (id, m) => quietly(joined.fillMeta(id, m)) });
   }
   engine = new Engine(room, sources, {
     onStatus: renderStatus,
@@ -244,7 +268,7 @@ async function enterRoom(code, name) {
     renderNow();
     engine.tick();
   });
-  onConnectionChange((c) => { $('offline').hidden = c; });
+  room.unsubs.push(onConnectionChange((c) => { $('offline').hidden = c; }));
   keepAwake();
   renderSpotifyButton();
   window.__jam = { room, engine, serverNow }; // for automated tests
@@ -252,7 +276,8 @@ async function enterRoom(code, name) {
   const pendingShare = localStorage.getItem(LS.share);
   if (pendingShare) {
     localStorage.removeItem(LS.share);
-    await addFromText(pendingShare, {});
+    // The person is in the Jam already, so trouble with this song must not throw them out of it.
+    act(addFromText(pendingShare, {}));
   }
 }
 
@@ -260,8 +285,9 @@ async function leaveRoom() {
   if (!room) return;
   engine?.destroy();
   engine = null;
-  await room.leave().catch(() => {});
+  const left = room;
   room = null;
+  quietly(left.leave()); // without internet this can take forever, so don't wait for it
   localStorage.removeItem(LS.room);
   setUrlRoom(null);
   wakeLock?.release?.().catch(() => {});
@@ -276,24 +302,31 @@ const matching = new Set();
 async function needMatch(item) {
   if (matching.has(item.id)) return;
   matching.add(item.id);
+  const inRoom = room;
   const m = item.title && item.ytMatch !== 'none' ? await findYouTubeMatch(item) : 'none';
+  if (!inRoom || inRoom !== room) return; // left the Jam meanwhile
   if (m === null) { setTimeout(() => matching.delete(item.id), youtubeSearchesUsedUp() ? 300000 : 15000); return; } // retry later
-  if (item.source === 'tidal' && m === 'none') {
-    const reason = 'No YouTube version of this TIDAL song was found.';
+  if (m === 'none' && (item.source === 'tidal' || !spotifyConfigured())) {
+    const reason = `No YouTube version of this ${SOURCE_NAME[item.source]} song was found.`;
     toast(`Skipped: ${reason}`, 4000);
-    await room?.markUnplayable(item.id, reason);
+    await quietly(inRoom.markUnplayable(item.id, reason));
     return;
   }
-  await room?.setMatch(item.id, m);
+  try {
+    await inRoom.setMatch(item.id, m);
+  } catch {
+    setTimeout(() => matching.delete(item.id), 15000); // retry later
+  }
 }
 
 // Spotify songs added by someone without Spotify have no title yet: fill them in.
 async function fillMissingMeta() {
-  if (!room || !spotifyLoggedIn()) return;
-  for (const it of room.queue) {
+  const inRoom = room;
+  if (!inRoom || !spotifyLoggedIn()) return;
+  for (const it of inRoom.queue) {
     if (it.source !== 'spotify' || it.durationMs || filledMeta.has(it.id)) continue;
     filledMeta.add(it.id);
-    try { await room.fillMeta(it.id, await spotifyTrackMeta(it.ref)); } catch { /* try again next session */ }
+    try { await inRoom.fillMeta(it.id, await spotifyTrackMeta(it.ref)); } catch { /* try again next session */ }
   }
 }
 
@@ -341,8 +374,8 @@ function frame() {
   if (room && !$('view-room').hidden) {
     const pb = room.data.playback;
     const it = currentItem();
-    const pos = it ? expectedPosition(pb, serverNow()) : 0;
     const dur = it?.durationMs || 0;
+    const pos = it ? Math.min(expectedPosition(pb, serverNow()), dur || Infinity) : 0;
     if (!seeking) {
       const v = dur ? Math.min(1000, Math.max(0, Math.round((pos / dur) * 1000))) : 0;
       $('seek').value = String(v);
@@ -461,7 +494,13 @@ function startDrag(e, li, handle) {
       const rest = items.filter((el) => el !== li);
       rest.splice(to, 0, li);
       list.append(...rest);
-      room.moveTo(id, to).catch((err) => { toast('Could not move the song. Try again.'); console.warn(err); renderQueue(); });
+      // Songs may have come or gone during the drag, so go by the neighbours, not by the number.
+      const others = room.queue.filter((q) => q.id !== id);
+      const at = (el) => (el ? others.findIndex((q) => q.id === el.dataset.id) : -1);
+      const [prev, next] = [at(rest[to - 1]), at(rest[to + 1])];
+      const index = to === 0 ? 0 : prev >= 0 ? prev + 1 : next >= 0 ? next : to;
+      room.moveTo(id, index).catch((err) => { toast('Could not move the song. Try again.'); console.warn(err); });
+      renderQueue();
     } else if (queueStale) renderQueue();
   };
   handle.addEventListener('pointermove', move);
@@ -785,35 +824,43 @@ function wireStaticUi() {
     const pb = room.data.playback;
     if (!pb || !pb.itemId || pb.ended) {
       const first = room.queue.find((q) => !q.unplayable);
-      if (first) room.playItem(first.id);
+      if (first) act(room.playItem(first.id));
     } else {
-      room.togglePlay();
+      act(room.togglePlay());
     }
   });
-  $('btn-next').addEventListener('click', () => room.next());
-  $('btn-prev').addEventListener('click', () => room.prev());
+  $('btn-next').addEventListener('click', () => act(room.next()));
+  $('btn-prev').addEventListener('click', () => act(room.prev()));
   const seek = $('seek');
+  let seekItem = null;
   seek.addEventListener('input', () => {
+    if (!seeking) seekItem = currentItem()?.id;
     seeking = true;
     const dur = currentItem()?.durationMs || 0;
     $('t-pos').textContent = fmt((seek.value / 1000) * dur);
     seek.style.setProperty('--p', `${seek.value / 10}%`);
   });
-  seek.addEventListener('change', async () => {
-    const dur = currentItem()?.durationMs || 0;
-    if (dur) await room.seekTo((seek.value / 1000) * dur);
+  seek.addEventListener('change', () => {
+    const it = currentItem();
+    // If the next song began during the drag, the chosen spot was meant for the old one.
+    if (it?.durationMs && it.id === seekItem) act(room.seekTo((seek.value / 1000) * it.durationMs));
     seeking = false;
   });
+  // Dragging back to where it started is no "change", so letting go has to count as well.
+  for (const ev of ['pointerup', 'pointercancel', 'touchend', 'touchcancel']) {
+    seek.addEventListener(ev, () => setTimeout(() => { seeking = false; }, 100));
+  }
   $('btn-spotify').addEventListener('click', () => startSpotifyLogin());
   $('btn-spotify-out').addEventListener('click', async () => {
+    engine?.sources.spotify.stop(); // pauses the Spotify app while Jam still may
     spotifyLogout();
     renderSpotifyButton();
-    await room?.setServices({ spotify: false });
+    quietly(room?.setServices({ spotify: false }));
     closeDialog('dlg-members');
     toast('Spotify disconnected');
   });
-  $('item-play').addEventListener('click', () => { room.playItem(menuItemId); closeDialog('dlg-item'); });
-  $('item-next').addEventListener('click', () => { room.moveNext(menuItemId); closeDialog('dlg-item'); toast('Plays next'); });
+  $('item-play').addEventListener('click', () => { act(room.playItem(menuItemId)); closeDialog('dlg-item'); });
+  $('item-next').addEventListener('click', () => { act(room.moveNext(menuItemId)); closeDialog('dlg-item'); toast('Plays next'); });
   const moveBy = (delta) => {
     const i = room.queue.findIndex((q) => q.id === menuItemId);
     if (i < 0) return;
@@ -822,7 +869,7 @@ function wireStaticUi() {
   };
   $('item-up').addEventListener('click', () => moveBy(-1));
   $('item-down').addEventListener('click', () => moveBy(1));
-  $('item-remove').addEventListener('click', () => { room.removeItem(menuItemId); closeDialog('dlg-item'); });
+  $('item-remove').addEventListener('click', () => { act(room.removeItem(menuItemId)); closeDialog('dlg-item'); });
   $('help-spotify').textContent = !CONFIG.youtubeApiKey
     ? 'Needs Spotify Premium, connected in Jam.'
     : `Paste a song link and Jam plays its YouTube version, no Spotify account needed.${spotifyConfigured() ? ' Phones with Spotify Premium connected play it in Spotify.' : ''}`;

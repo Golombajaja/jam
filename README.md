@@ -12,7 +12,6 @@ the same moment, wherever they are. Friends join with a link or QR code, no acco
 TIDAL can't be controlled by other apps, and its developer player only plays 30-second previews,
 which is why TIDAL songs play as their YouTube version. TIDAL links don't reveal the song's name
 to a website either, so it is typed once; each phone remembers it for 30 days.
-TIDAL songs start like every other song; the 15 s start mentioned below no longer applies.
 
 Optional Spotify sign-in: with a `spotifyClientId`, Jam remote-controls each signed-in person's own
 Spotify app instead. Spotify allows this only for people with Premium whose email you added by hand
@@ -28,9 +27,10 @@ a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app 
 - Shared state lives in a Firebase Realtime Database room `rooms/<CODE>`: the queue, who is
   in the Jam, and one playback record `{itemId, playing, positionMs, at}`. "At server time
   `at` the song was at `positionMs`." Every phone computes where the song should be now
-  from Firebase's server clock and nudges its own player if it is off. Changes are made in
+  from Firebase's server clock. It lines itself up at the start of each song, and after that only
+  if it is 30 s or more off. The playback speed is never changed. Changes are made in
   transactions, so two people pressing Next at once skip one song.
-- New songs start 1.5 s in the future (15 s for TIDAL), so every phone can buffer and starts together.
+- New songs start 1.5 s in the future, so every phone can buffer and starts together.
 - Clean-up without a server (free on the Spark plan): `activity/<CODE>` holds the server time
   someone last had the Jam open (refreshed on join, when a song is added, and every 6 hours while
   open). Whenever someone starts a Jam, their phone deletes up to 20 Jams unused for more than
@@ -57,7 +57,7 @@ a Spotify or TIDAL link. Pasted YouTube links don't. When they run out, the app 
 npm install
 npx firebase emulators:start --only database,auth --project demo-jam   # needs Java 21+
 node test/serve.mjs docs 8080
-npm test   # links, timeline, database rules, end-to-end
+npm test   # links, timeline, song-start sync, database rules, end-to-end
 ```
 
 The end-to-end tests run several simulated phones (iPhone and Android sizes) in one Jam

@@ -4,6 +4,7 @@ import { expectedPosition } from './timeline.js';
 import { spotifyPlayableHere } from './spotifyAuth.js';
 
 const TICK_MS = 500;
+const MISSING_MS = 2000; // the playing song is gone from the queue for this long: move on
 const END_GRACE_MS = 600; // let the player report "ended" itself before forcing the next song
 
 export class Engine {
@@ -40,7 +41,16 @@ export class Engine {
 
   tick() {
     const { pb, item } = this.current();
-    if (!item) { this.switchTo(null); return; }
+    clearTimeout(this.wakeTimer);
+    if (!item) {
+      this.blockStatus = null;
+      this.note = null;
+      this.switchTo(null);
+      this.onStatus(null); // e.g. a "looking for this song" message that no longer applies
+      this.skipMissing(pb);
+      return;
+    }
+    this.missing = null;
     const { name, play, can, note } = this.route(item);
     const src = this.sources[name];
     if (!src) {
@@ -53,7 +63,13 @@ export class Engine {
     this.blockStatus = can.ok ? null : can;
     this.note = note;
     if (can.ok) {
-      Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
+      try {
+        Promise.resolve(src.sync(play, expected, !!pb.playing, pb.rev)).catch((e) => console.warn('sync failed', e));
+      } catch (e) {
+        console.warn('sync failed', e);
+      }
+      const wake = src.wakeIn?.(expected, !!pb.playing);
+      if (wake != null && wake < TICK_MS) this.wakeTimer = setTimeout(() => this.tick(), wake);
     }
     this.emitStatus();
 
@@ -61,9 +77,25 @@ export class Engine {
     // this phone can't play the song (e.g. no Spotify) or missed the "ended" event.
     const key = `${item.id}:${pb.rev}`;
     if (pb.playing && item.durationMs && expected >= item.durationMs + END_GRACE_MS && this.advancedFor !== key) {
-      this.advancedFor = key;
-      this.room.advanceFrom(item.id);
+      this.moveOn(key, item.id);
     }
+  }
+
+  moveOn(key, itemId) {
+    this.advancedFor = key;
+    this.room.advanceFrom(itemId).catch((e) => {
+      console.warn('could not move on', e);
+      setTimeout(() => { if (this.advancedFor === key) this.advancedFor = ''; }, 3000); // try again
+    });
+  }
+
+  // Someone removed a song in the same moment as it started somewhere else. Without this,
+  // the Jam would wait silently for a song that no longer exists.
+  skipMissing(pb) {
+    if (!pb?.itemId || pb.ended) { this.missing = null; return; }
+    const key = `${pb.itemId}:${pb.rev}`;
+    if (this.missing?.key !== key) this.missing = { key, since: Date.now() };
+    else if (Date.now() - this.missing.since > MISSING_MS && this.advancedFor !== key) this.moveOn(key, pb.itemId);
   }
 
   // Decides how this phone plays the item. A Spotify song on a phone without
@@ -152,8 +184,7 @@ export class Engine {
     // Only trust "ended" near the real end, not after a stray stop.
     const expected = expectedPosition(pb, serverNow());
     if (item.durationMs ? expected < item.durationMs - 5000 : expected < 5000) return;
-    this.advancedFor = key;
-    this.room.advanceFrom(itemId);
+    this.moveOn(key, itemId);
   }
 
   switchTo(name) {
@@ -165,6 +196,8 @@ export class Engine {
 
   destroy() {
     clearInterval(this.timer);
+    clearTimeout(this.wakeTimer);
     this.switchTo(null);
+    for (const s of Object.values(this.sources)) s.destroy?.();
   }
 }
