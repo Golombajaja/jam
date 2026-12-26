@@ -625,7 +625,7 @@ function openAdd() {
   $('add-help').hidden = false;
   updateAddButton();
   openDialog('dlg-add');
-  setTimeout(() => $('add-input').focus(), 50);
+  $('add-input').focus(); // during the tap, so the iPhone keyboard opens and no later focus steals the typing
 }
 
 const isLink = (v) => !!parseLink(v).source || /^https?:|^spotify:/i.test(v);
@@ -746,8 +746,7 @@ async function onAddSubmit(e) {
 // The song can't be added yet: explain it in the Add sheet, which is opened with the link
 // filled in if the song was shared from another app. With needName, a (better) name helps.
 function explainInAddSheet(link, msg, needName) {
-  const wasOpen = $('dlg-add').open;
-  if (!wasOpen) {
+  if (!$('dlg-add').open) {
     openAdd();
     $('add-input').value = link;
     onAddInput();
@@ -755,8 +754,7 @@ function explainInAddSheet(link, msg, needName) {
   showAddError(msg);
   if (!needName) return;
   $('tidal-extra').hidden = false;
-  if (wasOpen) $('tidal-title').focus();
-  else setTimeout(() => $('tidal-title').focus(), 60); // after openAdd's own focus
+  $('tidal-title').focus();
 }
 
 function lookupFailed(service) {
