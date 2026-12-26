@@ -1780,6 +1780,48 @@ await test('Song change by itself: next to no silence, together, and nobody jump
   await closeAll(a, b);
 });
 
+await test('After the queue and loop: a repeat and a recommended song start together, without a gap, also on a phone without connection', async () => {
+  const a = await phone('A', 'iPhone 15', { recommend: true });
+  const b = await phone('B', 'Pixel 7', { recommend: true });
+  for (const p of [a, b]) {
+    await p.ctx.addInitScript(() => {
+      window.__findSongs = async () => ({ songs: [{ source: 'youtube', ref: 'LONGLONGLON', title: 'Tip', artist: 'Band', durationMs: 120000 }] });
+    });
+  }
+  const code = await startJam(a, 'Ana');
+  await joinJam(b, code, 'Ben');
+  await addSong(a, 'https://youtu.be/aaaaaaaaaaa'); // 12 s, the only song
+  await a.evaluate(() => { const { room } = window.__jam; return room.setLoop(room.queue[0].id, 'once'); });
+  await waitFor(async () => (await recs(b)).length === 1 && (await expected(a)) > 5000 && (await expected(b)) > 5000, 'recommended song waits', 15000);
+  await b.ctx.setOffline(true); // hears nothing of either change, like a locked phone
+  for (const p of [a, b]) {
+    await p.evaluate(() => {
+      const y = window.__yt;
+      const w = window.__watch = { longest: 0, since: null, seeks: y.seeks || 0, log: [] };
+      setInterval(() => {
+        const { room, serverNow } = window.__jam; const x = room.data.playback; const t = performance.now();
+        if (y.getPlayerState() === 1) w.since = null; else { w.since ??= t; w.longest = Math.max(w.longest, t - w.since); }
+        const pos = serverNow() - x.at + x.positionMs;
+        const key = `${y.videoId}:${x.round || 0}`;
+        if (pos > 3000 && pos < 4000 && !w.log.some((l) => l.key === key)) w.log.push({ key, off: Math.round(y._now() * 1000 - pos) });
+      }, 10);
+    });
+  }
+  await sleep(24000);
+  await b.ctx.setOffline(false);
+  await sleep(4000);
+  const seen = await Promise.all([a, b].map((p) => p.evaluate(() => ({ ...window.__watch, jumps: (window.__yt.seeks || 0) - window.__watch.seeks, speeds: window.__yt.calls.filter((c) => c.startsWith('rate')) }))));
+  for (const x of seen) {
+    console.log(`   silence ${Math.round(x.longest)} ms, ${JSON.stringify(x.log)}, jumps ${x.jumps}`);
+    assert.deepEqual(x.log.map((l) => l.key), ['aaaaaaaaaaa:1', 'LONGLONGLON:0']);
+    assert.ok(x.log.every((l) => Math.abs(l.off) < 200) && x.longest < 500);
+    assert.deepEqual([x.jumps, x.speeds], [0, []]);
+  }
+  assert.deepEqual([(await pb(a)).itemId, (await pb(b)).itemId], Array(2).fill((await recs(a))[0].id));
+  noErrors(a);
+  await closeAll(a, b);
+});
+
 await test('Screenshots of every screen (visual check)', async () => {
   const a = await phone('A', 'iPhone 15', { ytKey: 'test-yt-key' });
   await a.goto(BASE + Q);
